@@ -1,0 +1,7 @@
+{
+  "mappings": [
+    { "address": "01", "pump": 1, "nozzle": 1, "fuelGradeId": 1, "fuelGradeName": "CNG" },
+    { "address": "02", "pump": 2, "nozzle": 1, "fuelGradeId": 1, "fuelGradeName": "CNG" },
+    { "address": "03", "pump": 3, "nozzle": 1, "fuelGradeId": 1, "fuelGradeName": "CNG" }
+  ]
+}
