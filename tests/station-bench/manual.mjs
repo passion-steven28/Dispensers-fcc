@@ -2,17 +2,18 @@ import { once } from 'node:events';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { openTestDatabase } from '../../dist/tests/fixtures/postgres.js';
 
 const quotePowerShell = value => "'" + value.replaceAll("'", "''") + "'";
 
 export async function holdManualStation({ dir, project, server, origin, settings, signal }) {
-  const sqlite = join(dir, 'fcc.sqlite');
+  const fixtureDb = await openTestDatabase(process.env.TEST_DATABASE_URL ?? '');
   const preload = join(dir, 'fcc-env.cjs');
   const env = {
     SERIAL_PORT: 'COM10', SERIAL_BAUD: '19200',
     STATION_CONFIG: join(project, 'config/station.json'), STATION_TIMEZONE: 'Africa/Dar_es_Salaam',
     PTS_BASE_URL: origin, PTS_ID: settings.controllerId,
-    SQLITE_PATH: sqlite, HTTP_HOST: '127.0.0.1', HTTP_PORT: '7080',
+    DATABASE_URL: fixtureDb.databaseUrl, HTTP_HOST: '127.0.0.1', HTTP_PORT: '7080',
   };
   // Node preloads these values in the FCC process even if the second terminal has station settings.
   try {
@@ -22,12 +23,13 @@ export async function holdManualStation({ dir, project, server, origin, settings
     console.log('\nFCC diagnostics: http://127.0.0.1:7080/diagnostics');
     console.log('Station transactions: ' + origin + '/ops/transactions');
     console.log('Live pump status: ' + origin + '/ops/pumps');
-    console.log('FCC ledger: ' + sqlite);
-    console.log('\nKeep this window open during the sale. When finished, stop the FCC with Ctrl+C in its window, then press Enter here.');
+    console.log('FCC PostgreSQL test schema: ' + fixtureDb.schema);
+    console.log('\nKeep this window open during the transaction. When finished, stop the FCC with Ctrl+C in its window, then press Enter here.');
     const input = createInterface({ input: process.stdin, terminal: false, signal });
     input.once('line', () => input.close());
     await once(input, 'close');
   } finally {
-    rmSync(preload, { force: true });
+    try { rmSync(preload, { force: true }); }
+    finally { await fixtureDb.close(); }
   }
 }

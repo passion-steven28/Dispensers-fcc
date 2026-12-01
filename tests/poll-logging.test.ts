@@ -1,14 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import { pino } from 'pino';
-import { pollOnce, PollState } from '../src/serial/poller.js';
-import { SerialBus } from '../src/serial/port.js';
-import { openLedger } from '../src/storage/database.js';
-import { SalesStore } from '../src/storage/sales-store.js';
-import { config, saleData, TestPort, wire } from './fixtures/serial.js';
+import { pollOnce, PollState } from '../src/application/poll-dispensers.js';
+import { SerialBus } from '../src/infrastructure/serial/port.js';
+import { testDatabase, readTransactions, rejectUploadWrites, resumeUploadWrites } from './fixtures/postgres.js';
+import { TransactionStore } from '../src/infrastructure/postgres/transaction-store.js';
+import { config, transactionData, TestPort, wire } from './fixtures/serial.js';
 
 function recordEvents() {
   const events: Record<string, unknown>[] = [];
@@ -183,12 +180,11 @@ test('diagnoses the literal Docklight terminator, then a bad checksum, before ac
 });
 
 test('pump 03 simulator mode requires a valid STATUS before GET_TXN and a valid TXN before ACK', async t => {
-  const directory = mkdtempSync(join(tmpdir(), 'fcc-literal-ending-'));
-  const db = openLedger(join(directory, 'ledger.sqlite'), config.ptsId);
-  const store = new SalesStore(db);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
   const { logger, events } = recordEvents();
   let status = ':03|STATUS|03|6B\\r\\n';
-  let transaction = ':03|TXN|' + saleData + '|CHK\\r\\n';
+  let transaction = ':03|TXN|' + transactionData + '|CHK\\r\\n';
   const port = new TestPort(({ address, command }, device) => {
     if (command === 'STATUS') device.emit('data', Buffer.from(status));
     if (command === 'GET_TXN') device.emit('data', Buffer.from(transaction));
@@ -199,8 +195,6 @@ test('pump 03 simulator mode requires a valid STATUS before GET_TXN and a valid 
   });
   t.after(async () => {
     await bus.close();
-    db.close();
-    rmSync(directory, { recursive: true, force: true });
   });
   const poll = () => pollOnce('03', bus, store, config, new AbortController().signal);
   const requests = () => port.writes.map(frame => frame.command);
@@ -218,26 +212,25 @@ test('pump 03 simulator mode requires a valid STATUS before GET_TXN and a valid 
   const ready = events.find(row => row.event === 'serial_reply' && row.reply === 'STATUS');
   assert.equal(ready?.bytes, 20);
   assert.equal(ready?.wire, ':03|STATUS|03|14\\\\r\\\\n');
-  assert.equal(db.prepare('SELECT count(*) AS n FROM transactions').get()?.n, 0);
+  assert.equal((await readTransactions(db)).length, 0);
 
   port.writes.length = 0;
-  transaction = wire('03', 'TXN', saleData).toString('ascii').replace(/\r\n$/, '\\r\\n');
+  transaction = wire('03', 'TXN', transactionData).toString('ascii').replace(/\r\n$/, '\\r\\n');
   await poll();
   assert.deepEqual(requests(), ['STATUS', 'GET_TXN', 'ACK_TXN']);
-  assert.equal(db.prepare('SELECT release_state FROM transactions').get()?.release_state, 'confirmed');
+  assert.equal((await readTransactions(db))[0]?.release_state, 'confirmed');
 });
 
-test('logs one committed capture across replays, the successful release and safe sale fields on the wire', async () => {
+test('logs one committed capture across replays, the successful release and safe transaction fields on the wire', async t => {
   const { logger, events } = recordEvents();
-  const directory = mkdtempSync(join(tmpdir(), 'fcc-poll-log-'));
-  const db = openLedger(join(directory, 'ledger.sqlite'), config.ptsId);
-  const store = new SalesStore(db);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
   const state = new PollState(config.mappings, logger);
   const signal = new AbortController().signal;
   let acceptAck = false;
   const port = new TestPort(({ address, command }, device) => {
     if (command === 'STATUS') device.reply(address, 'STATUS', '03');
-    if (command === 'GET_TXN') device.reply(address, 'TXN', saleData + 'EXTRA=private-receipt-field;');
+    if (command === 'GET_TXN') device.reply(address, 'TXN', transactionData + 'EXTRA=private-receipt-field;');
     if (command === 'ACK_TXN') {
       if (acceptAck) device.reply(address, 'ACK_OK', '');
       else device.reply(address, 'ERROR', 'CODE=01;DESC=private-device-error');
@@ -245,19 +238,19 @@ test('logs one committed capture across replays, the successful release and safe
   });
   const bus = new SerialBus({ serialPort: 'fixture', serialBaud: 9600 }, { createPort: () => port, logger });
   try {
-    db.exec("CREATE TRIGGER fail_capture BEFORE INSERT ON transactions BEGIN SELECT RAISE(ABORT, 'failed commit'); END");
-    await assert.rejects(pollOnce('01', bus, store, config, signal, state), /failed commit/);
-    assert.ok(!events.some(row => row.event === 'sale_captured' || row.event === 'sale_acknowledged'));
-    db.exec('DROP TRIGGER fail_capture');
+    await rejectUploadWrites(db, 'INSERT', true);
+    await assert.rejects(pollOnce('01', bus, store, config, signal, state), /injected upload write failure/);
+    assert.ok(!events.some(row => row.event === 'transaction_captured' || row.event === 'transaction_acknowledged'));
+    await resumeUploadWrites(db);
     await assert.rejects(pollOnce('01', bus, store, config, signal, state), /error code 01/);
-    assert.ok(!events.some(row => row.event === 'sale_acknowledged'));
+    assert.ok(!events.some(row => row.event === 'transaction_acknowledged'));
 
     acceptAck = true;
     await pollOnce('01', bus, store, config, signal, state);
-    const captures = events.filter(row => row.event === 'sale_captured');
+    const captures = events.filter(row => row.event === 'transaction_captured');
     assert.equal(captures.length, 1);
     assert.equal(captures[0].sourceId, '0001050');
-    assert.deepEqual(events.filter(row => row.event === 'sale_acknowledged').map(row => row.saleId), [captures[0].saleId]);
+    assert.deepEqual(events.filter(row => row.event === 'transaction_acknowledged').map(row => row.transactionId), [captures[0].transactionId]);
     const lastExchanges = events.filter(row => row.event === 'serial_request' || row.event === 'serial_reply').slice(-6);
     assert.deepEqual(lastExchanges.map(row => row.reply ?? row.command), ['STATUS', 'STATUS', 'GET_TXN', 'TXN', 'ACK_TXN', 'ACK_OK']);
     assert.ok(lastExchanges.every(row => row.level === 20));
@@ -269,7 +262,5 @@ test('logs one committed capture across replays, the successful release and safe
     assert.doesNotMatch(JSON.stringify(events), /private-receipt-field|private-device-error/);
   } finally {
     await bus.close();
-    db.close();
-    rmSync(directory, { recursive: true, force: true });
   }
 });

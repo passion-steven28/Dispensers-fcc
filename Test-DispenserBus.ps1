@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Runs three sales and a restart-recovery test on the local SerialLoom bus.
+Runs three transactions and a restart-recovery test on the local SerialLoom bus.
 .DESCRIPTION
 Stop the regular dispenser simulator and other polling clients first. Docklight
 can remain open on its own port to display the traffic. The test starts its own
@@ -136,7 +136,7 @@ function Verify-Status([string]$address, [string]$state) {
     Expect (Exchange $address 'STATUS' '' 'STATUS') $state "STATUS on nozzle $address"
 }
 
-function Read-Sale([string]$address, [decimal]$volume, [decimal]$price, [decimal]$total) {
+function Read-Transaction([string]$address, [decimal]$volume, [decimal]$price, [decimal]$total) {
     $raw = Exchange $address 'GET_TXN' '' 'TXN'
     if (-not $raw.EndsWith(';')) { throw "Missing final semicolon in TXN: $raw" }
     $fields = @{}
@@ -164,7 +164,7 @@ function Read-Sale([string]$address, [decimal]$volume, [decimal]$price, [decimal
 
 $volumes = @([decimal]12.64, [decimal]2.50, [decimal]3.75)
 $prices = @([decimal]323, [decimal]1700, [decimal]248)
-$sales = @{}
+$transactions = @{}
 try {
     Write-Host "Test receipts: $receiptDirectory"
     Start-TestSimulator
@@ -188,38 +188,38 @@ try {
         $address = $addresses[$i]
         & $simulator -Action Finish -Address $address -Volume $volumes[$i] -StateDirectory $stateDirectory | Out-Null
         Verify-Status $address '03'
-        $sales[$address] = Read-Sale $address $volumes[$i] $prices[$i] $volumes[$i]
-        Expect (Exchange $address 'GET_TXN' '' 'TXN') $sales[$address].Data "Repeat GET_TXN $address"
+        $transactions[$address] = Read-Transaction $address $volumes[$i] $prices[$i] $volumes[$i]
+        Expect (Exchange $address 'GET_TXN' '' 'TXN') $transactions[$address].Data "Repeat GET_TXN $address"
         if ($i -lt 2) { Verify-Status $addresses[$i+1] '02' }
     }
-    Write-Host 'All three independent sales completed. Restarting the test simulator before acknowledgment.'
+    Write-Host 'All three independent transactions completed. Restarting the test simulator before acknowledgment.'
     Stop-TestSimulator
     Start-TestSimulator
     Expect (Exchange '02' 'ACK_TXN' 'TXN_ID=0' 'ERROR') 'CODE=01;DESC=NO_TXN' 'Unmatched transaction ACK'
     foreach ($address in $addresses) {
         Verify-Status $address '03'
         $raw = Exchange $address 'GET_TXN' '' 'TXN'
-        Expect $raw $sales[$address].Data "Recovery read $address"
-        $receipt = Join-Path $receiptDirectory ("$address-" + $sales[$address].Id + '.txt')
+        Expect $raw $transactions[$address].Data "Recovery read $address"
+        $receipt = Join-Path $receiptDirectory ("$address-" + $transactions[$address].Id + '.txt')
         [IO.File]::WriteAllText($receipt, $raw, [Text.Encoding]::ASCII)
         Expect ([IO.File]::ReadAllText($receipt)) $raw "Stored receipt $address"
-        $ack = 'TXN_ID=' + $sales[$address].Id
+        $ack = 'TXN_ID=' + $transactions[$address].Id
         Expect (Exchange $address 'ACK_TXN' $ack 'ACK_OK') '' "ACK $address"
         Expect (Exchange $address 'ACK_TXN' $ack 'ACK_OK') '' "Repeated ACK $address"
         Verify-Status $address '01'
-        Expect (Exchange $address 'GET_TXN' '' 'ERROR') 'CODE=01;DESC=NO_TXN' "Cleared sale $address"
+        Expect (Exchange $address 'GET_TXN' '' 'ERROR') 'CODE=01;DESC=NO_TXN' "Cleared transaction $address"
         Write-Host "PASS nozzle $address | $raw"
     }
     & $simulator -Action Lift -Address '01' -StateDirectory $stateDirectory | Out-Null
     & $simulator -Action Finish -Address '01' -Volume 1.50 -StateDirectory $stateDirectory | Out-Null
     Verify-Status '01' '03'
-    $next = Read-Sale '01' ([decimal]1.50) $prices[0] ($volumes[0] + [decimal]1.50)
-    if ($next.Id -eq $sales['01'].Id) { throw 'A second sale reused the first transaction ID.' }
+    $next = Read-Transaction '01' ([decimal]1.50) $prices[0] ($volumes[0] + [decimal]1.50)
+    if ($next.Id -eq $transactions['01'].Id) { throw 'A second transaction reused the first transaction ID.' }
     [IO.File]::WriteAllText((Join-Path $receiptDirectory ("01-" + $next.Id + '.txt')), $next.Data, [Text.Encoding]::ASCII)
-    Expect (Exchange '01' 'ACK_TXN' ('TXN_ID=' + $next.Id) 'ACK_OK') '' 'Second sale ACK'
+    Expect (Exchange '01' 'ACK_TXN' ('TXN_ID=' + $next.Id) 'ACK_OK') '' 'Second transaction ACK'
     foreach ($address in $addresses) { Verify-Status $address '01' }
     if ($port.BytesToRead -gt 0) { throw 'Unexpected trailing bus traffic after the final reply.' }
-    Write-Host "PASS subsequent sale, totalizer, per-nozzle pricing, checksums, CRLF and recovery."
+    Write-Host "PASS subsequent transaction, totalizer, per-nozzle pricing, checksums, CRLF and recovery."
 } catch {
     $testFailure = $_
     throw

@@ -4,13 +4,13 @@ import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { expectedData, receiverControl, until, type Receipt } from './com10-bench.js';
 
-interface SaleDetail {
+interface TransactionDetail {
   transactionId: number; controllerId: string; pumpId: number; nozzleId: number; ptsTransaction: number;
   originalEndTime: string; volume: number; price: number; amount: number;
   sourceConflict: boolean; matchStatus: string; customerRequestId: string | null;
   receipt: { mode: string }; print: { status: string };
 }
-interface History { total: number; transactions: SaleDetail[] }
+interface History { total: number; transactions: TransactionDetail[] }
 
 export function stationSettings() {
   const keys = ['URL', 'ID', 'CONTROL'].map(key => 'FCC_TEST_PTS_' + key).concat('FCC_TEST_POS_API_KEY');
@@ -43,7 +43,7 @@ export class Station {
   }
 
   history() { return this.query<History>('/api/v1/pos/transactions?controllerId=' + this.settings.id); }
-  private detail(id: number) { return this.query<SaleDetail>('/api/v1/pos/transactions/' + id); }
+  private detail(id: number) { return this.query<TransactionDetail>('/api/v1/pos/transactions/' + id); }
 
   async preflight() {
     const setup = await this.query<{ timezone: string; controllers: { controllerId: string; pumps: unknown[] }[] }>('/api/v1/pos/bootstrap');
@@ -51,7 +51,7 @@ export class Station {
     assert.deepEqual(setup.controllers.find(x => x.controllerId === this.settings.id)?.pumps, [1, 2, 3].map(pumpId =>
       ({ pumpId, nozzles: [{ nozzleId: 1, fuelGradeId: 1, fuelGradeName: 'CNG' }] })));
     const history = await this.history();
-    assert.equal(history.total, 0, 'Test controller must have empty sale history');
+    assert.equal(history.total, 0, 'Test controller must have empty transaction history');
     assert.equal(history.transactions.length, 0);
     const requests = await this.query<{ total: number }>('/api/v1/customer-requests?controllerId=' + this.settings.id);
     assert.equal(requests.total, 0, 'Test controller must have empty customer request history');
@@ -89,16 +89,16 @@ export class Station {
   }
 
   async observeMatch() {
-    const id = await until('POS matching before the next pump 1 sale', async () => {
+    const id = await until('POS matching before the next pump 1 transaction', async () => {
       const history = await this.history();
       assert.equal(history.total, 4);
       const matches = history.transactions.filter(t => t.pumpId === 1 && t.ptsTransaction === 1051);
       assert.equal(matches.length, 1);
-      const sale = await this.detail(matches[0].transactionId);
-      assert.equal(sale.matchStatus, 'matched');
-      assert.equal(sale.customerRequestId, this.requestId);
-      assert.equal(sale.sourceConflict, false);
-      return sale.transactionId;
+      const transaction = await this.detail(matches[0].transactionId);
+      assert.equal(transaction.matchStatus, 'matched');
+      assert.equal(transaction.customerRequestId, this.requestId);
+      assert.equal(transaction.sourceConflict, false);
+      return transaction.transactionId;
     }, 3500);
     this.matchedTransactionIds.push(id);
     assert.equal(id, this.matchedTransactionIds[0], 'POS business ID changed on replay');

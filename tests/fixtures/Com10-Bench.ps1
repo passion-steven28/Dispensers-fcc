@@ -42,5 +42,5 @@ if ($Action -eq 'Probe') {
     & $simulator -Action Lift -Address $Address -StateDirectory $StateDirectory | Out-Null
 } else {
     $result = & $simulator -Action Finish -Address $Address -Volume $Volume -StateDirectory $StateDirectory
-    [pscustomobject]@{ Address=$Address; Sale=$result.Pending } | ConvertTo-Json -Compress
+    [pscustomobject]@{ Address=$Address; Transaction=$result.Pending } | ConvertTo-Json -Compress
 }

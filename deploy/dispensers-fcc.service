@@ -1,6 +1,6 @@
 [Unit]
-Description=Three-dispenser sales forecourt controller
-After=local-fs.target
+Description=Three-dispenser transaction forecourt controller
+After=local-fs.target network.target
 
 [Service]
 Type=exec
@@ -8,14 +8,11 @@ User=dispensers-fcc
 Group=dispensers-fcc
 WorkingDirectory=/opt/dispensers-fcc
 Environment=STATION_CONFIG=/etc/dispensers-fcc/station.json
-Environment=SQLITE_PATH=/var/lib/dispensers-fcc/fcc.sqlite
 Environment=LOG_DIRECTORY=/var/log/dispensers-fcc
 Environment=LOG_FORMAT=json
 EnvironmentFile=/etc/dispensers-fcc/fcc.env
 LogsDirectory=dispensers-fcc
 LogsDirectoryMode=0750
-StateDirectory=dispensers-fcc
-StateDirectoryMode=0750
 UMask=0077
 ExecStart=/usr/bin/node /opt/dispensers-fcc/dist/src/server.js
 Restart=on-failure

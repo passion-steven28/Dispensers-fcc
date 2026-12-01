@@ -109,10 +109,10 @@ export async function stopSimulator(proc: ChildProcess, dir: string) {
 
 export interface Receipt {
   Address: string;
-  Sale: { TXN_ID: string; DATE: string; TIME: string; VOL: string; PRICE: string; AMT: string; TOT_VOL: string };
+  Transaction: { TXN_ID: string; DATE: string; TIME: string; VOL: string; PRICE: string; AMT: string; TOT_VOL: string };
 }
 
-export function expectedData({ Address, Sale: s }: Receipt) {
+export function expectedData({ Address, Transaction: s }: Receipt) {
   return {
     Pump: Number(Address), Nozzle: 1, Transaction: Number(s.TXN_ID),
     DateTime: s.DATE.replace(/^(..)(..)(..)$/, '20$1-$2-$3') + 'T' + s.TIME.replace(/^(..)(..)(..)$/, '$1:$2:$3'),

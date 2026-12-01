@@ -8,20 +8,43 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env dist/src/server.js",
-    "build": "tsc && node -e \"require('node:fs').cpSync('src/storage/migrations', 'dist/src/storage/migrations', {recursive: true})\"",
+    "build": "tsc && npm run build:dashboard",
+    "build:dashboard": "tsc -p dashboard/tsconfig.json && vite build dashboard",
+    "db:migrate": "node --env-file-if-exists=.env dist/src/infrastructure/postgres/migrate.js",
     "dev": "tsc --watch",
-    "test": "npm run build && node --test \"dist/tests/*.test.js\""
+    "dev:dashboard": "vite dashboard --host 127.0.0.1",
+    "test": "npm run build && node tests/run.mjs"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@types/express": "5.0.6",
     "@types/node": "24.19.2",
-    "typescript": "5.9.3"
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "shadcn": "4.23.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "8.4.0"
   },
   "dependencies": {
+    "@base-ui/react": "1.9.0",
+    "@fontsource-variable/bricolage-grotesque": "5.3.0",
+    "@fontsource/ibm-plex-mono": "5.3.0",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
     "express": "5.3.0",
+    "lucide-react": "1.85.0",
+    "node-cron": "^4.6.0",
+    "pg": "8.23.1",
     "pino": "10.4.0",
     "pino-pretty": "13.2.0",
     "pino-roll": "4.0.0",
-    "serialport": "13.0.0"
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "reflect-metadata": "0.2.2",
+    "serialport": "13.0.0",
+    "tailwind-merge": "3.7.2",
+    "typeorm": "1.1.3"
   }
 }

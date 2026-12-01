@@ -15,7 +15,7 @@ const { values: { manual }, positionals } = parseArgs({ options: { manual: { typ
 assert.ok(positionals.length <= 1, 'Usage: node tests/station-bench/run.mjs [--manual] [path-to-api]');
 const api = resolve(positionals[0] ?? join(project, '../pts-system/api'));
 assert.ok(existsSync(join(api, 'src/app.ts')) && existsSync(join(api, 'node_modules/mysql2')), 'Supply an installed pts-system/api directory');
-const tests = join(project, 'dist/tests/sale-flow.test.js');
+const tests = join(project, 'dist/tests/transaction-flow.test.js');
 const server = join(project, 'dist/src/server.js');
 assert.ok(existsSync(manual ? server : tests), 'Run npm ci and npm run build in the FCC first');
 execFileSync('bun.exe', ['--version'], { windowsHide: true });

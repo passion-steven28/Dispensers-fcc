@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { FrameDecoder, type Frame } from '../../src/serial/protocol.js';
+import { FrameDecoder, type Frame } from '../../src/infrastructure/serial/protocol.js';
 
 export const config = {
   ptsId: 'FCC001',
@@ -7,7 +7,7 @@ export const config = {
     address, pump: index + 1, nozzle: 1, fuelGradeId: 1, fuelGradeName: 'CNG',
   })),
 };
-export const saleData = 'TXN_ID=0001050;DATE=250215;TIME=113045;VOL=12.64;PRICE=321;AMT=4058;TOT_VOL=1538970.98;';
+export const transactionData = 'TXN_ID=0001050;DATE=250215;TIME=113045;VOL=12.64;PRICE=321;AMT=4058;TOT_VOL=1538970.98;';
 
 export function wire(address: string, command: string, data: string): Buffer {
   const body = Buffer.from([address, command, data].join('|'), 'ascii');

@@ -1,24 +1,29 @@
 import { writeSync } from 'node:fs';
-import { pollOnce } from '../../src/serial/poller.js';
-import { SerialBus } from '../../src/serial/port.js';
-import { openLedger } from '../../src/storage/database.js';
-import { SalesStore } from '../../src/storage/sales-store.js';
-import { config, TestPort, saleData } from './serial.js';
+import { pollOnce } from '../../src/application/poll-dispensers.js';
+import { SerialBus } from '../../src/infrastructure/serial/port.js';
+import type { EntityManager } from 'typeorm';
+import { openDatabase } from '../../src/infrastructure/postgres/data-source.js';
+import { TransactionStore } from '../../src/infrastructure/postgres/transaction-store.js';
+import { config, TestPort, transactionData } from './serial.js';
 
-const [path, point] = process.argv.slice(2);
-const db = openLedger(path, config.ptsId);
+const [point] = process.argv.slice(2);
+const db = await openDatabase(process.env.DATABASE_URL ?? '');
 function barrier() {
   writeSync(1, 'barrier\n');
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
   return 0;
 }
 if (point === 'uncommitted') {
-  db.function('hold_capture', barrier);
-  db.exec('CREATE TEMP TRIGGER hold AFTER INSERT ON transactions BEGIN SELECT hold_capture(); END');
+  const start = db.transaction.bind(db);
+  db.transaction = (<T>(work: (manager: EntityManager) => Promise<T>) => start(async manager => {
+    const result = await work(manager);
+    barrier();
+    return result;
+  })) as typeof db.transaction;
 }
 const port = new TestPort((request, p) => {
   if (request.command === 'STATUS') p.reply('01', 'STATUS', '03');
-  else if (request.command === 'GET_TXN') p.reply('01', 'TXN', saleData);
+  else if (request.command === 'GET_TXN') p.reply('01', 'TXN', transactionData);
   else throw new Error('ACK reached the writer before interruption');
 });
 const bus = new SerialBus({ serialPort: 'fixture', serialBaud: 19200 }, { createPort: () => port });
@@ -27,5 +32,5 @@ await pollOnce('01', {
     if (command === 'ACK_TXN' && point === 'committed') barrier();
     return bus.exchange(address, command, data, signal);
   },
-}, new SalesStore(db), config, new AbortController().signal);
+}, new TransactionStore(db), config, new AbortController().signal);
 throw new Error('Child passed the requested crash boundary');

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { MAX_ENVELOPE_BYTES } from './sales/pts-payload.js';
+import { MAX_ENVELOPE_BYTES } from './infrastructure/pts/pts-payload.js';
+import { validateDatabaseUrl } from './infrastructure/postgres/data-source.js';
 
 export interface PumpMapping {
   address: string;
@@ -19,7 +20,7 @@ export interface Config {
   stationTimezone: string;
   ptsId: string;
   ptsBaseUrl: string;
-  sqlitePath: string;
+  databaseUrl: string;
   httpHost: string;
   httpPort: number;
 }
@@ -102,8 +103,7 @@ export function validateConfig(config: Config): Config {
   if (!isIP(httpHost) && !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$/i.test(httpHost)) {
     throw new Error('Invalid HTTP_HOST');
   }
-  const sqlitePath = setting(config.sqlitePath, 'SQLITE_PATH');
-  if (sqlitePath === ':memory:' || sqlitePath.startsWith('file:')) throw new Error('SQLITE_PATH requires a persistent filesystem path');
+  const databaseUrl = validateDatabaseUrl(config.databaseUrl);
   if (config.serialAcceptLiteralCrlf !== undefined && typeof config.serialAcceptLiteralCrlf !== 'boolean') {
     throw new Error('SERIAL_ACCEPT_LITERAL_CRLF must be true or false');
   }
@@ -112,7 +112,7 @@ export function validateConfig(config: Config): Config {
     serialPort: setting(config.serialPort, 'SERIAL_PORT'), serialBaud: integer(config.serialBaud, 'SERIAL_BAUD', 0xffffffff),
     serialAcceptLiteralCrlf: config.serialAcceptLiteralCrlf ?? false,
     stationTimezone, ptsId: ptsId.toUpperCase(), ptsBaseUrl: receiver.href.replace(/\/$/, ''),
-    sqlitePath, httpHost,
+    databaseUrl, httpHost,
     httpPort: integer(config.httpPort, 'HTTP_PORT', 65535),
   };
 }
@@ -134,7 +134,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     serialAcceptLiteralCrlf: acceptLiteralCrlf === 'true',
     stationTimezone: env.STATION_TIMEZONE ?? 'Africa/Dar_es_Salaam',
     ptsId: env.PTS_ID ?? '', ptsBaseUrl: env.PTS_BASE_URL ?? '',
-    sqlitePath: env.SQLITE_PATH ?? './fcc.sqlite', httpHost: env.HTTP_HOST ?? '127.0.0.1',
+    databaseUrl: env.DATABASE_URL ?? '', httpHost: env.HTTP_HOST ?? '127.0.0.1',
     httpPort: numeric(env.HTTP_PORT ?? '7080', 'HTTP_PORT'),
   });
 }

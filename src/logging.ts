@@ -28,7 +28,7 @@ function consoleDestination(env: NodeJS.ProcessEnv): DestinationStream {
       const { time, level, message } = record;
       console.log(pretty(compact ? { time, level, message } : record).trimEnd());
     }
-    catch { /* A closed console must not interrupt a sale. */ }
+    catch { /* A closed console must not interrupt a transaction. */ }
   } };
 }
 

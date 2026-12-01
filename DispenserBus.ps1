@@ -92,7 +92,7 @@ function Invoke-LocalControl {
             $unitPrice = [decimal]::Parse($nozzle.LiftPrice, $culture)
             $amount = [decimal]::Round(($Volume * $unitPrice), 0, [MidpointRounding]::AwayFromZero)
             $timestamp = [DateTime]::Now
-            $sale = [pscustomobject][ordered]@{
+            $transaction = [pscustomobject][ordered]@{
                 TXN_ID = ([long]$nozzle.NextId).ToString($culture)
                 DATE = $timestamp.ToString('yyMMdd', $culture)
                 TIME = $timestamp.ToString('HHmmss', $culture)
@@ -101,9 +101,9 @@ function Invoke-LocalControl {
                 AMT = $amount.ToString('0', $culture)
                 TOT_VOL = ($previous + $Volume).ToString('0.00', $culture)
             }
-            $nozzle.TotalVolume = $sale.TOT_VOL
+            $nozzle.TotalVolume = $transaction.TOT_VOL
             $nozzle.NextId = [long]($nozzle.NextId + 1)
-            $nozzle.Pending = $sale
+            $nozzle.Pending = $transaction
             $nozzle.LiftPrice = $null
             $nozzle.Status = '03'
         }
@@ -146,9 +146,9 @@ function Get-Reply([string]$Line, [string]$OwnAddress) {
             'GET_TXN' {
                 if ($payload) { return New-Frame $invalid }
                 if (!$nozzle.Pending) { return New-Frame $missing }
-                $sale = $nozzle.Pending
+                $transaction = $nozzle.Pending
                 $fields = foreach ($key in @('TXN_ID', 'DATE', 'TIME', 'VOL', 'PRICE', 'AMT', 'TOT_VOL')) {
-                    $key + '=' + $sale.$key + ';'
+                    $key + '=' + $transaction.$key + ';'
                 }
                 return New-Frame ("$id|TXN|" + ($fields -join ''))
             }

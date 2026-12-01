@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { openTestDatabase, readTransactions } from './postgres.js';
 import { addresses, availablePort, bench, expectedData, jsonFile, root, save, startFcc,
   startSimulator, stopChild, stopSimulator, until, type Receipt } from './com10-bench.js';
 import { Relay } from './com10-relay.js';
@@ -21,7 +21,6 @@ export async function com10Acceptance() {
   const ptsId = settings?.id ?? randomBytes(12).toString('hex').toUpperCase();
   const directory = mkdtempSync(join(process.env.FCC_TEST_EVIDENCE_PARENT || tmpdir(), 'fcc-com10-' + (station ? 'station-' : 'loopback-')));
   console.log('COM10 evidence: ' + directory);
-  const sqlite = join(directory, 'fcc.sqlite');
   const receipts: Receipt[] = [];
   const events: object[] = [];
   const record = (step: string, detail: object = {}) => {
@@ -34,6 +33,7 @@ export async function com10Acceptance() {
   let simulator: ReturnType<typeof startSimulator> | undefined;
   let stationOffline = false;
   let acquired = false;
+  const fixtureDb = await openTestDatabase(process.env.TEST_DATABASE_URL ?? '');
 
   const diagnostics = async (): Promise<Diagnostics> => {
     const response = await fetch('http://127.0.0.1:' + httpPort + '/diagnostics', { signal: AbortSignal.timeout(1500) });
@@ -52,42 +52,38 @@ export async function com10Acceptance() {
     });
     record('FCC polls', { nozzles: d.nozzles });
   }
-  function rows() {
-    using db = new DatabaseSync(sqlite, { readOnly: true });
-    return db.prepare('SELECT * FROM transactions ORDER BY id').all();
-  }
+  const rows = () => readTransactions(fixtureDb.dataSource);
   async function finish(address: string, kg: string, id: string, amount: number, total: number) {
     const receipt: Receipt = await bench(directory, 'Finish', '-Address', address, '-Volume', kg);
     receipts.push(receipt);
     save(directory, 'receipts', receipts);
     const data = expectedData(receipt);
-    assert.deepEqual([receipt.Address, receipt.Sale.TXN_ID, data.Volume, data.Price, data.Amount, data.TotalVolume],
+    assert.deepEqual([receipt.Address, receipt.Transaction.TXN_ID, data.Volume, data.Price, data.Amount, data.TotalVolume],
       [address, id, Number(kg), 321, amount, total]);
   }
   async function released(address: string, id: string) {
-    const n = await until('simulator ACK ' + address + '/' + id, () => {
+    const n = await until('simulator ACK ' + address + '/' + id, async () => {
       const nozzles: Nozzle[] = jsonFile(join(directory, 'state.json')).Nozzles;
       const n = nozzles.find(n => n.Address === address);
       assert.ok(n && n.Status === '01' && n.LastAcknowledgedId === id);
-      assert.equal(rows().find(r => r.address === address && r.source_id_raw === id)?.release_state, 'confirmed');
+      assert.equal((await rows()).find(r => r.address === address && r.source_id === id)?.release_state, 'confirmed');
       return n;
     });
     record('dispenser released', { address: n.Address, status: n.Status, acknowledgedId: n.LastAcknowledgedId });
   }
   async function delivered(count: number) {
-    await until(count + ' delivered sales', async () => {
+    await until(count + ' delivered transactions', async () => {
       if (relay.error) throw relay.error;
-      assert.equal(relay.sales.size, count);
-      assert.equal(rows().filter(r => r.delivery_state === 'delivered').length, count);
+      assert.equal(relay.transactions.size, count);
+      assert.equal((await rows()).filter(r => r.delivery_state === 'delivered').length, count);
       assert.equal((await diagnostics()).pendingCount, 0);
-    // A persisted retry deadline and the lost-response retry can each consume
-    // one full 60-second backoff before the FIFO can release its second sale.
-    }, 135_000);
+    // Recovery and the lost-response retry can each wait for a five-minute sweep.
+    }, 630_000);
   }
-  function pendingFacts(count: number) {
-    const pending = rows().filter(r => r.delivery_state === 'pending');
+  async function pendingFacts(count: number) {
+    const pending = (await rows()).filter(r => r.delivery_state === 'pending');
     assert.equal(pending.length, count);
-    return pending.map(r => ({ id: r.id, sourceId: r.source_id_raw, endLocal: r.end_local, body: r.body }));
+    return pending.map(r => ({ id: r.id, sourceId: r.source_id, endLocal: r.end_local, body: r.body }));
   }
   try {
     record('ports free', await bench(directory, 'Probe'));
@@ -100,7 +96,7 @@ export async function com10Acceptance() {
     assert.notEqual(relay.port, httpPort);
     const env = { ...process.env, STATION_CONFIG: join(root, 'config/station.json'), SERIAL_PORT: 'COM10',
       SERIAL_BAUD: '19200', STATION_TIMEZONE: 'Africa/Dar_es_Salaam', PTS_ID: ptsId,
-      PTS_BASE_URL: 'http://127.0.0.1:' + relay.port, SQLITE_PATH: sqlite, HTTP_HOST: '127.0.0.1', HTTP_PORT: String(httpPort) };
+      PTS_BASE_URL: 'http://127.0.0.1:' + relay.port, DATABASE_URL: fixtureDb.databaseUrl, HTTP_HOST: '127.0.0.1', HTTP_PORT: String(httpPort) };
     simulator = startSimulator(directory);
     const ready = await until('simulator COM11–13', () => {
       const r = jsonFile(join(directory, 'ready.json'));
@@ -120,7 +116,7 @@ export async function com10Acceptance() {
     await polls('02');
     await until('filling status at receiver', () => assert.deepEqual(relay.statusRosters.at(-1)?.FillingStatus?.Ids, [1, 2, 3]));
     assert.equal(relay.attempts.length, 0);
-    record('idle and fueling status delivered', { fccPid: fcc.pid, port: 'COM10', salePosts: 0 });
+    record('idle and fueling status delivered', { fccPid: fcc.pid, port: 'COM10', transactionPosts: 0 });
     await finish('01', '12.64', '1050', 4057, 12.64);
     await finish('02', '2.50', '1050', 803, 2.50);
     await finish('03', '3.75', '1050', 1204, 3.75);
@@ -141,18 +137,18 @@ export async function com10Acceptance() {
       await finish('01', kg, id, amount, total);
       await released('01', id);
       if (station) await station.assertOffline();
-      record('offline release', { id, pending: pendingFacts(++count), relayPosts: relay.attempts.length });
+      record('offline release', { id, pending: await pendingFacts(++count), relayPosts: relay.attempts.length });
     }
     assert.equal(relay.attempts.length, 3);
-    const pending = pendingFacts(2);
+    const pending = await pendingFacts(2);
     const oldPid = fcc.pid;
     await stopChild(fcc);
     fcc = startFcc(directory, env);
     assert.notEqual(fcc.pid, oldPid);
     await polls('01');
-    assert.deepEqual(pendingFacts(2), pending);
+    assert.deepEqual(await pendingFacts(2), pending);
     assert.equal((await diagnostics()).pendingCount, 2);
-    record('FCC restarted with two pending sales', { oldPid, newPid: fcc.pid, sqlite, pending });
+    record('FCC restarted with two pending transactions', { oldPid, newPid: fcc.pid, schema: fixtureDb.schema, pending });
     if (station) {
       await station.power('Online');
       stationOffline = false;
@@ -162,24 +158,24 @@ export async function com10Acceptance() {
     await delivered(5);
     assert.equal(relay.attempts.length, 6);
     assert.deepEqual(relay.attempts.slice(3).map(a => a.transaction), [1051, 1051, 1052]);
-    const final = rows();
+    const final = await rows();
     assert.equal(final.length, 5);
     for (const r of receipts) {
-      const s = r.Sale;
+      const s = r.Transaction;
       const data = expectedData(r);
-      const row = final.find(row => row.address === r.Address && row.source_id_raw === s.TXN_ID);
+      const row = final.find(row => row.address === r.Address && row.source_id === s.TXN_ID);
       assert.ok(row);
-      assert.deepEqual([row.pts_id, row.end_local, row.pump, row.nozzle, row.volume, row.price, row.amount, row.total_volume,
-        row.release_state, row.delivery_state], [ptsId, data.DateTime, data.Pump, data.Nozzle, s.VOL, s.PRICE, s.AMT, s.TOT_VOL,
+      assert.deepEqual([JSON.parse(row.body).PtsId, row.end_local, row.pump, Number(row.volume), Number(row.price), Number(row.amount), Number(row.total_volume),
+        row.release_state, row.delivery_state], [ptsId, data.DateTime, data.Pump, Number(s.VOL), Number(s.PRICE), Number(s.AMT), Number(s.TOT_VOL),
         'confirmed', 'delivered']);
       assert.deepEqual(JSON.parse(String(row.body)).Packets[0].Data, data);
       const attempts = relay.attempts.filter(a => a.transaction === data.Transaction && a.pump === data.Pump);
       assert.equal(attempts.length, data.Transaction === 1051 ? 2 : 1);
       assert.ok(attempts.every(a => a.body === row.body && a.packetId === row.packet_id));
     }
-    const business = station ? await station.verify(receipts) : Array.from(relay.sales.values(), body => JSON.parse(body));
-    save(directory, 'receiver-sales', business);
-    record('five verified sales', { posts: 6, businessCount: business.length, pendingCount: (await diagnostics()).pendingCount,
+    const business = station ? await station.verify(receipts) : Array.from(relay.transactions.values(), body => JSON.parse(body));
+    save(directory, 'receiver-transactions', business);
+    record('five verified transactions', { posts: 6, businessCount: business.length, pendingCount: (await diagnostics()).pendingCount,
       matchedTransactionIds: station?.matchedTransactionIds });
   } finally {
     const stopped = await Promise.allSettled([
@@ -191,11 +187,11 @@ export async function com10Acceptance() {
       try { record('ports released', await bench(directory, 'Probe')); }
       catch (err) { errors.push(err); }
     }
-    if (existsSync(sqlite)) {
-      using db = new DatabaseSync(sqlite, { readOnly: true });
-      await backup(db, join(directory, 'ledger.snapshot.sqlite'));
-    }
-    console.log('Retained ledger and receipts: ' + directory);
+    try { save(directory, 'transactions.snapshot', await rows()); }
+    catch (error) { errors.push(error); }
+    try { await fixtureDb.close(); }
+    catch (error) { errors.push(error); }
+    console.log('Retained transactions and receipts: ' + directory);
     if (errors.length) throw new AggregateError(errors, 'COM10 cleanup failed');
   }
 }

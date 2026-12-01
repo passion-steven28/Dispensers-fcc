@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { encodeRequest, FrameDecoder, type RequestCommand } from '../src/serial/protocol.js';
-import { SerialBus } from '../src/serial/port.js';
+import { encodeRequest, FrameDecoder, type RequestCommand } from '../src/infrastructure/serial/protocol.js';
+import { SerialBus } from '../src/infrastructure/serial/port.js';
 import { config, TestPort, wire, type Callback } from './fixtures/serial.js';
 
 const fueling = ':01|STATUS|02|17\r\n';

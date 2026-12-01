@@ -1,41 +1,34 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { dirname } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createPtsClient } from '../src/pts/client.js';
-import { runUploader, systemClock, uploadNext } from '../src/pts/uploader.js';
-import { parseSale } from '../src/sales/sale.js';
-import { FrameDecoder } from '../src/serial/protocol.js';
-import { openLedger } from '../src/storage/database.js';
-import { SalesStore } from '../src/storage/sales-store.js';
-import { config, saleData, wire } from './fixtures/serial.js';
+import { createPtsClient } from '../src/infrastructure/pts/client.js';
+import { runUploader, uploadNext } from '../src/application/upload-transactions.js';
+import { parseTransaction } from '../src/infrastructure/serial/parse-transaction.js';
+import { FrameDecoder } from '../src/infrastructure/serial/protocol.js';
+import { TransactionStore } from '../src/infrastructure/postgres/transaction-store.js';
+import { testDatabase, rejectUploadWrites, resumeUploadWrites, type TransactionRow } from './fixtures/postgres.js';
+import { config, transactionData, wire } from './fixtures/serial.js';
 
 const signal = new AbortController().signal;
 function clock() {
   let time = Date.now();
-  return { ...systemClock, now: () => time, advanceTo: (due: number) => { time = due; }, random: () => 0 };
+  return { now: () => time, advanceTo: (due: number) => { time = due; } };
 }
 
-function ledgerPath(t: TestContext): string {
-  const dir = mkdtempSync(join(tmpdir(), 'fcc-delivery-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return join(dir, 'fcc.sqlite');
-}
-
-function capture(store: SalesStore, pump: number, source: number, address = config.mappings[pump - 1].address, fuelGradeName = 'CNG') {
-  const [frame] = new FrameDecoder().push(wire(address, 'TXN', saleData.replace('0001050', String(source))));
+async function capture(store: TransactionStore, pump: number, source: number, address = config.mappings[pump - 1].address, fuelGradeName = 'CNG') {
+  const [frame] = new FrameDecoder().push(wire(address, 'TXN', transactionData.replace('0001050', String(source))));
   const mapping = { ...config.mappings[pump - 1], address, fuelGradeName };
-  return store.capture(parseSale(frame), mapping, config.ptsId).saleId;
+  return (await store.capture(parseTransaction(frame), mapping, config.ptsId)).transactionId;
 }
 
-function row(store: SalesStore, id = 1) {
-  return store.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id)!;
+async function row(store: TransactionStore, id = 1): Promise<TransactionRow> {
+  const [result] = await store.db.query('SELECT * FROM transaction_uploads WHERE transaction_id = $1', [id]);
+  assert.ok(result);
+  return result;
 }
 
 function packet(body: Buffer) {
@@ -72,12 +65,12 @@ async function receiver(t: TestContext, reply: Reply, prefix = '') {
 
 for (const prefix of ['', '/installation']) {
   test('posts frozen bytes without an Authorization header to the transaction route under ' + (prefix || '/'), async t => {
-    using db = openLedger(ledgerPath(t));
-    const store = new SalesStore(db);
-    capture(store, 1, 1050);
+    const { dataSource: db } = await testDatabase(t);
+    const store = new TransactionStore(db);
+    await capture(store, 1, 1050);
     // Legal whitespace distinguishes stored bytes from a newly serialized envelope.
-    db.exec("UPDATE transactions SET body = body || char(10)");
-    const original = Buffer.from(String(row(store).body));
+    await db.query('UPDATE transaction_uploads SET body = body || chr(10)');
+    const original = Buffer.from(String((await row(store)).body));
     const http = await receiver(t, (res, body) => res.end(JSON.stringify(ack(body))), prefix);
     assert.equal(await uploadNext(store, http.client, clock(), signal), true);
     assert.equal(await uploadNext(store, http.client, clock(), signal), false);
@@ -85,8 +78,8 @@ for (const prefix of ['', '/installation']) {
       path: prefix + '/api/v1/transactions', method: 'POST', authorization: undefined,
       contentType: 'application/json', body: original,
     }]);
-    assert.equal(row(store).delivery_state, 'delivered');
-    assert.equal(row(store).attempt_count, 1);
+    assert.equal((await row(store)).delivery_state, 'delivered');
+    assert.equal((await row(store)).attempt_count, 1);
   });
 }
 
@@ -106,34 +99,34 @@ test('requires HTTP 200 and exactly one matching explicit acknowledgment, never 
   let respond: Reply;
   const http = await receiver(t, (res, body) => respond(res, body));
   for (const [label, fn] of Object.entries(badResponses)) {
-    using db = openLedger(ledgerPath(t));
-    const store = new SalesStore(db);
-    capture(store, 1, 1050);
+    const { dataSource: db } = await testDatabase(t);
+    const store = new TransactionStore(db);
+    await capture(store, 1, 1050);
     respond = fn;
     await uploadNext(store, http.client, clock(), signal);
-    assert.equal(row(store).delivery_state, 'pending', label);
-    assert.ok(Number(row(store).next_attempt_at) > 0, label);
-    assert.doesNotMatch(String(row(store).last_error), /private upstream/);
+    assert.equal((await row(store)).delivery_state, 'pending', label);
+    assert.ok(Number((await row(store)).next_attempt_at) > 0, label);
+    assert.doesNotMatch(String((await row(store)).last_error), /private upstream/);
   }
   assert.equal(http.requests.length, Object.keys(badResponses).length);
   assert.ok(http.requests.every(r => r.path === '/api/v1/transactions'));
 });
 
 test('the five-second deadline also bounds a response that stalls after its headers', { timeout: 10000 }, async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  capture(store, 1, 1050);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  await capture(store, 1, 1050);
   const http = await receiver(t, res => { res.writeHead(200); res.write('{'); });
   await uploadNext(store, http.client, clock(), signal);
-  assert.equal(row(store).delivery_state, 'pending');
-  assert.match(String(row(store).last_error), /timeout|timed out/i);
+  assert.equal((await row(store)).delivery_state, 'pending');
+  assert.match(String((await row(store)).last_error), /timeout|timed out/i);
 });
 
 test('non-200 replies retain the HTTP classification and only a recognized receiver error code', async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  capture(store, 1, 1050);
-  const sale = String(row(store).body);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  await capture(store, 1, 1050);
+  const transaction = String((await row(store)).body);
   let respond: Reply;
   const http = await receiver(t, (res, body) => respond(res, body));
   const privateDetail = 'private upstream details';
@@ -144,7 +137,7 @@ test('non-200 replies retain the HTTP classification and only a recognized recei
     [500, 'INTERNAL_ERROR', 'retryable'],
   ] as const) {
     respond = res => res.writeHead(status).end(errorBody(code));
-    assert.deepEqual(await http.client(sale, signal), { status: classification, reason: 'PTS HTTP ' + status + ' ' + code });
+    assert.deepEqual(await http.client(transaction, signal), { status: classification, reason: 'PTS HTTP ' + status + ' ' + code });
   }
 
   const fallback: Reply[] = [
@@ -158,48 +151,48 @@ test('non-200 replies retain the HTTP classification and only a recognized recei
   ];
   for (const reply of fallback) {
     respond = (res, body) => { res.writeHead(401); reply(res, body); };
-    assert.deepEqual(await http.client(sale, signal), { status: 'rejected', reason: 'PTS HTTP 401' });
+    assert.deepEqual(await http.client(transaction, signal), { status: 'rejected', reason: 'PTS HTTP 401' });
   }
 });
 
 test('a stalled error body falls back to the known HTTP rejection at the request deadline', { timeout: 10000 }, async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  capture(store, 1, 1050);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  await capture(store, 1, 1050);
   const http = await receiver(t, res => { res.writeHead(401); res.write('{'); });
-  assert.deepEqual(await http.client(String(row(store).body), signal), { status: 'rejected', reason: 'PTS HTTP 401' });
+  assert.deepEqual(await http.client(String((await row(store)).body), signal), { status: 'rejected', reason: 'PTS HTTP 401' });
 });
 
 for (const interruption of ['lost response', 'killed after OK', 'local write failure']) {
   test('replays identical bytes to one receiver business row after ' + interruption, async t => {
-    const path = ledgerPath(t);
-    using business = new DatabaseSync(join(dirname(path), 'receiver.sqlite'));
-    business.exec('CREATE TABLE receipts (controller TEXT, pump INTEGER, txn INTEGER, end_local TEXT, UNIQUE(controller,pump,txn,end_local))');
+    const fixtureDb = await testDatabase(t);
+    const business = new Set<string>();
     let count = 0;
     const http = await receiver(t, (res, body) => {
       const { Data } = packet(body);
-      business.prepare('INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, ?)').run(JSON.parse(body.toString()).PtsId, Data.Pump, Data.Transaction, Data.DateTime);
+      business.add(JSON.stringify([JSON.parse(body.toString()).PtsId, Data.Pump, Data.Transaction, Data.DateTime]));
       if (++count === 1 && interruption === 'lost response') res.destroy();
       else res.end(JSON.stringify(ack(body)));
     });
     const time = clock();
     {
-      using firstDb = openLedger(path);
-      const store = new SalesStore(firstDb);
-      capture(store, 1, 1050);
+      const firstDb = fixtureDb.dataSource;
+      const store = new TransactionStore(firstDb);
+      await capture(store, 1, 1050);
       if (interruption === 'lost response') {
         await uploadNext(store, http.client, time, signal);
       } else if (interruption === 'local write failure') {
-        firstDb.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE OF delivery_state ON transactions BEGIN SELECT RAISE(ABORT, 'injected local update failure'); END");
-        await assert.rejects(uploadNext(store, http.client, time, signal), /injected local update failure/);
+        await rejectUploadWrites(firstDb, 'UPDATE');
+        await assert.rejects(uploadNext(store, http.client, time, signal), /injected upload write failure/);
+        await resumeUploadWrites(firstDb);
       } else {
         const child = spawn(process.execPath, ['--input-type=module', '-e', `
-          import { openLedger } from '../src/storage/database.js';
-          import { SalesStore } from '../src/storage/sales-store.js';
-          import { createPtsClient } from '../src/pts/client.js';
-          import { uploadNext, systemClock } from '../src/pts/uploader.js';
-          process.on('message', async ({ path, settings }) => {
-            const store = new SalesStore(openLedger(path));
+          import { openDatabase } from '../src/infrastructure/postgres/data-source.js';
+          import { TransactionStore } from '../src/infrastructure/postgres/transaction-store.js';
+          import { createPtsClient } from '../src/infrastructure/pts/client.js';
+          import { uploadNext, systemClock } from '../src/application/upload-transactions.js';
+          process.on('message', async ({ databaseUrl, settings }) => {
+            const store = new TransactionStore(await openDatabase(databaseUrl));
             const client = createPtsClient(settings);
             await uploadNext(store, async (body, signal) => {
               const result = await client(body, signal);
@@ -211,22 +204,22 @@ for (const interruption of ['lost response', 'killed after OK', 'local write fai
         const exited = once(child, 'exit');
         try {
           const barrier = once(child, 'message', { signal: AbortSignal.timeout(5000) });
-          child.send({ path, settings: http.settings });
+          child.send({ databaseUrl: fixtureDb.databaseUrl, settings: http.settings });
           const [status] = await Promise.race([barrier, exited]);
           assert.equal(status, 'delivered');
         } finally { child.kill('SIGKILL'); await exited; }
       }
-      assert.equal(row(store).delivery_state, 'pending');
-      assert.equal(row(store).attempt_count, 1);
-      time.advanceTo(Math.max(time.now(), Number(row(store).next_attempt_at)));
+      assert.equal((await row(store)).delivery_state, 'pending');
+      assert.equal((await row(store)).attempt_count, 1);
+      time.advanceTo(Math.max(time.now(), Number((await row(store)).next_attempt_at)));
     }
-    using restarted = openLedger(path);
-    const store = new SalesStore(restarted);
+    const restarted = await fixtureDb.reopen();
+    const store = new TransactionStore(restarted);
     assert.equal(await uploadNext(store, http.client, time, signal), true);
     assert.equal(await uploadNext(store, http.client, time, signal), false);
-    assert.equal(row(store).delivery_state, 'delivered');
-    assert.equal(row(store).attempt_count, 2);
-    assert.equal(business.prepare('SELECT count(*) AS n FROM receipts').get()!.n, 1);
+    assert.equal((await row(store)).delivery_state, 'delivered');
+    assert.equal((await row(store)).attempt_count, 2);
+    assert.equal(business.size, 1);
     assert.equal(http.requests.length, 2);
     assert.deepEqual(http.requests[0].body, http.requests[1].body);
   });
@@ -234,7 +227,7 @@ for (const interruption of ['lost response', 'killed after OK', 'local write fai
 
 for (const status of [400, 401, 429, 503]) {
   test('HTTP ' + status + ' persists its retry and holds the pump head across restart', async t => {
-    const path = ledgerPath(t);
+    const fixtureDb = await testDatabase(t);
     const time = clock();
     let rejectHead = true;
     const http = await receiver(t, (res, body) => {
@@ -243,23 +236,24 @@ for (const status of [400, 401, 429, 503]) {
     });
     let due: number;
     {
-      using db = openLedger(path);
-      const store = new SalesStore(db);
-      capture(store, 1, 1050);
-      // A newly mapped source can share the old pending sale's frozen PTS pump.
-      capture(store, 1, 2500, '03', 'Changed grade');
-      capture(store, 2, 1050);
+      const db = fixtureDb.dataSource;
+      const store = new TransactionStore(db);
+      await capture(store, 1, 1050);
+      // A newly mapped source can share the old pending transaction's frozen PTS pump.
+      await capture(store, 1, 2500, '03', 'Changed grade');
+      await capture(store, 2, 1050);
       await uploadNext(store, http.client, time, signal);
-      due = Number(row(store).next_attempt_at);
-      assert.equal(due - time.now(), status === 400 || status === 401 ? 300000 : 1000);
-      assert.match(String(row(store).last_error), new RegExp(String(status)));
-      assert.doesNotMatch(String(row(store).last_error), /private/);
+      due = Number((await row(store)).next_attempt_at);
+      assert.ok(due > time.now() && due - time.now() <= 300_000);
+      assert.equal(due % 300_000, 0);
+      assert.match(String((await row(store)).last_error), new RegExp(String(status)));
+      assert.doesNotMatch(String((await row(store)).last_error), /private/);
     }
-    using db = openLedger(path);
-    const store = new SalesStore(db);
+    const db = await fixtureDb.reopen();
+    const store = new TransactionStore(db);
     await uploadNext(store, http.client, time, signal);
-    assert.equal(row(store, 3).delivery_state, 'delivered');
-    assert.equal(row(store, 2).attempt_count, 0);
+    assert.equal((await row(store, 3)).delivery_state, 'delivered');
+    assert.equal((await row(store, 2)).attempt_count, 0);
     time.advanceTo(due - 1);
     assert.equal(await uploadNext(store, http.client, time, signal), false);
     time.advanceTo(due);
@@ -270,18 +264,17 @@ for (const status of [400, 401, 429, 503]) {
   });
 }
 
-test('rotates three eligible pumps with an older backlog and a new sale during delivery', { timeout: 3000 }, async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  for (const pump of [1, 2, 3]) for (const source of [1, 2, 3]) capture(store, pump, source);
+test('rotates three eligible pumps with an older backlog and a new transaction during delivery', { timeout: 3000 }, async t => {
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  for (const pump of [1, 2, 3]) for (const source of [1, 2, 3]) await capture(store, pump, source);
   const controller = new AbortController();
   const seen: number[] = [];
   let inFlight = 0;
   await runUploader(store, async (body, signal) => {
     assert.equal(++inFlight, 1);
-    assert.equal(db.isTransaction, false);
     if (!seen.length) {
-      capture(store, 1, 4);
+      await capture(store, 1, 4);
       assert.equal(await uploadNext(store, () => { throw new Error('overlapping client'); }, clock(), signal), false);
     }
     const { Data } = packet(Buffer.from(body));
@@ -293,27 +286,22 @@ test('rotates three eligible pumps with an older backlog and a new sale during d
   assert.deepEqual(seen, [1, 2, 3, 1, 2, 3, 1, 2, 3, 1]);
 });
 
-test('transient retries use exponential jitter and retain a 60-second ceiling', async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  capture(store, 1, 1050);
+test('a failure during a retry sweep is scheduled for the next sweep', async t => {
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  await capture(store, 1, 1050);
   const time = clock();
-  time.random = () => 0.5;
-  for (const expected of [1500, 3000, 6000, 12000, 24000, 45000, 45000]) {
-    await uploadNext(store, async () => ({ status: 'retryable', reason: 'PTS HTTP 503' }), time, signal);
-    const due = Number(row(store).next_attempt_at);
-    assert.equal(due - time.now(), expected);
-    time.advanceTo(due);
-  }
-  time.random = () => 0.999999;
+  const sweepAt = Date.parse('2026-12-01T09:00:00Z');
+  time.advanceTo(sweepAt);
   await uploadNext(store, async () => ({ status: 'retryable', reason: 'PTS HTTP 503' }), time, signal);
-  assert.equal(Number(row(store).next_attempt_at) - time.now(), 60000);
+  assert.equal(Number((await row(store)).next_attempt_at), Date.parse('2026-12-01T09:05:00Z'));
+  assert.equal(await uploadNext(store, async () => ({ status: 'delivered' }), time, signal), false);
 });
 
 test('shutdown during a POST leaves its original bytes eligible for immediate restart', { timeout: 3000 }, async t => {
-  using db = openLedger(ledgerPath(t));
-  const store = new SalesStore(db);
-  capture(store, 1, 1050);
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  await capture(store, 1, 1050);
   const http = await receiver(t, () => {});
   const controller = new AbortController();
   const running = runUploader(store, http.client, clock(), AbortSignal.any([controller.signal, t.signal]));
@@ -323,20 +311,47 @@ test('shutdown during a POST leaves its original bytes eligible for immediate re
     controller.abort();
     await running;
   }
-  assert.equal(row(store).delivery_state, 'pending');
-  assert.equal(row(store).next_attempt_at, 0);
-  assert.deepEqual(http.requests[0].body, Buffer.from(String(row(store).body)));
+  assert.equal((await row(store)).delivery_state, 'pending');
+  assert.equal((await row(store)).next_attempt_at, null);
+  assert.deepEqual(http.requests[0].body, Buffer.from(String((await row(store)).body)));
 });
 
-test('idle queue sleep wakes immediately on shutdown', { timeout: 2000 }, async t => {
-  using db = openLedger(ledgerPath(t));
+test('the five-minute cron retries all due pump heads while new transactions upload between sweeps', { timeout: 5000 }, async t => {
+  const { dataSource: db } = await testDatabase(t);
+  const store = new TransactionStore(db);
+  const first = await capture(store, 1, 1050);
+  const second = await capture(store, 2, 1050);
+  const sweepAt = Date.parse('2026-12-01T09:05:00Z');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: sweepAt - 2000 });
   const controller = new AbortController();
-  let notify!: (ms: number) => void;
-  const asleep = new Promise<number>(resolve => { notify = resolve; });
-  const time = clock();
-  time.sleep = (ms, signal) => { notify(ms); return systemClock.sleep(ms, signal); };
-  const pending = runUploader(new SalesStore(db), () => { throw new Error('unexpected client call'); }, time, controller.signal);
-  assert.equal(await asleep, 500);
-  controller.abort();
-  await pending;
+  const events = new EventEmitter();
+  const payloads: string[] = [];
+  let completed = 0;
+  const initial = once(events, '2', { signal: t.signal });
+  const running = runUploader(store, async body => {
+    payloads.push(body);
+    return payloads.length <= 2 ? { status: 'retryable', reason: 'PTS HTTP 503' } : { status: 'delivered' };
+  }, { now: () => Date.now() }, controller.signal, () => events.emit(String(++completed)));
+  try {
+    await initial;
+    assert.equal(Number((await row(store, first)).next_attempt_at), sweepAt);
+    assert.equal(Number((await row(store, second)).next_attempt_at), sweepAt);
+    const fresh = await capture(store, 3, 1050);
+    const freshSent = once(events, '3', { signal: t.signal });
+    t.mock.timers.tick(1000);
+    await freshSent;
+    assert.equal((await row(store, fresh)).delivery_state, 'delivered');
+    assert.equal((await row(store, first)).attempt_count, 1);
+    assert.equal((await row(store, second)).attempt_count, 1);
+    const retried = once(events, '5', { signal: t.signal });
+    t.mock.timers.tick(1000);
+    await retried;
+    assert.equal((await row(store, first)).delivery_state, 'delivered');
+    assert.equal((await row(store, second)).delivery_state, 'delivered');
+    assert.deepEqual(payloads, await Promise.all([first, second, fresh, first, second].map(async id => (await row(store, id)).body)));
+  } finally {
+    controller.abort();
+    await running;
+    t.mock.timers.reset();
+  }
 });

@@ -4,16 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import { LiveStatusPublisher } from '../src/pts/live-status.js';
-import { createPtsClient, type DeliveryResult } from '../src/pts/client.js';
-import { PollState } from '../src/serial/poller.js';
+import { LiveStatusPublisher } from '../src/application/publish-pump-status.js';
+import { createPtsClient, type DeliveryResult } from '../src/infrastructure/pts/client.js';
+import { PollState } from '../src/application/poll-dispensers.js';
 import { config } from './fixtures/serial.js';
 import { Relay } from './fixtures/com10-relay.js';
 
 const settings = { ...config, stationTimezone: 'Africa/Dar_es_Salaam' };
 const delivered = { status: 'delivered' } as const;
 
-test('station bench accepts a live snapshot without adding it to the sale audit', async () => {
+test('station bench accepts a live snapshot without adding it to the transaction audit', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fcc-status-relay-'));
   const relay = new Relay(dir, config.ptsId);
   try {
@@ -24,7 +24,7 @@ test('station bench accepts a live snapshot without adding it to the sale audit'
     assert.deepEqual(await send(JSON.stringify(body), new AbortController().signal), delivered);
     assert.equal(relay.error, undefined);
     assert.equal(relay.attempts.length, 0);
-    assert.equal(relay.sales.size, 0);
+    assert.equal(relay.transactions.size, 0);
   } finally {
     await relay.offline();
     rmSync(dir, { recursive: true, force: true });

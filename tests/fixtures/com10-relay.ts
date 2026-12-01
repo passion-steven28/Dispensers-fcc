@@ -11,7 +11,7 @@ interface Attempt {
 
 export class Relay {
   readonly attempts: Attempt[] = [];
-  readonly sales = new Map<string, string>();
+  readonly transactions = new Map<string, string>();
   readonly statusRosters: Record<string, { Ids: number[] }>[] = [];
   private server = createServer((req, res) => {
     void this.handle(req, res).catch(err => {
@@ -53,7 +53,7 @@ export class Relay {
     this.attempts.push(attempt);
     save(this.dir, 'http-attempts', this.attempts);
     const key = JSON.stringify([env.PtsId, Data.Pump, Data.Transaction, Data.DateTime]);
-    const previous = this.sales.get(key);
+    const previous = this.transactions.get(key);
     if (previous !== undefined) assert.equal(body, previous, 'Lost-response retry changed the original bytes');
     if (Data.Transaction === 1052) {
       assert.deepEqual(this.attempts.filter(a => a.transaction === 1051).map(a => a.outcome), ['committed-reply-dropped', 'acknowledged']);
@@ -61,7 +61,7 @@ export class Relay {
     }
     const reply = await this.acknowledgment(req.url, body, Id, Type);
     if (this.station && Data.Transaction === 1051) await this.station.observeMatch();
-    this.sales.set(key, body);
+    this.transactions.set(key, body);
     if (Data.Transaction === 1051 && !previous) {
       attempt.outcome = 'committed-reply-dropped';
       res.destroy();

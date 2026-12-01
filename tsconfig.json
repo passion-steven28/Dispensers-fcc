@@ -6,6 +6,7 @@
     "strict": true,
     "rootDir": ".",
     "outDir": "dist",
+    "paths": { "@/*": ["./dashboard/src/*"] },
     "noEmitOnError": true,
     "types": ["node"]
   },
