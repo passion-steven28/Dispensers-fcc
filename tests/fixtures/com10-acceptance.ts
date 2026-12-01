@@ -54,7 +54,7 @@ export async function com10Acceptance() {
   }
   function rows() {
     using db = new DatabaseSync(sqlite, { readOnly: true });
-    return db.prepare('SELECT * FROM sales ORDER BY id').all();
+    return db.prepare('SELECT * FROM transactions ORDER BY id').all();
   }
   async function finish(address: string, kg: string, id: string, amount: number, total: number) {
     const receipt: Receipt = await bench(directory, 'Finish', '-Address', address, '-Volume', kg);

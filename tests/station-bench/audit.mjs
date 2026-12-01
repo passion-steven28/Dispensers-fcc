@@ -44,7 +44,7 @@ export async function auditStation(settings, secret, origin, dir, evidence) {
   const ledger = new DatabaseSync(join(evidence, 'ledger.snapshot.sqlite'), { readOnly: true });
   try {
     assert.equal(ledger.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-    const local = ledger.prepare('SELECT * FROM sales ORDER BY id').all();
+    const local = ledger.prepare('SELECT * FROM transactions ORDER BY id').all();
     assert.equal(local.length, receipts.length);
     assert.equal(local.length, 5);
     for (const row of local) {

@@ -14,7 +14,7 @@ npm.cmd test
 
 `npm test` builds the project and runs the compiled `dist/tests/*.test.js` files with Node’s test runner. Leave `FCC_TEST_SERIAL_PORT` unset for this run. The COM10 acceptance case is opt-in and requires Windows and `FCC_TEST_SERIAL_PORT=COM10`. To run one test file after a build, use `node --test dist/tests/sale-flow.test.js`. [Package scripts](../package.json) · [COM10 test selection](../tests/sale-flow.test.ts)
 
-`npm run build` compiles TypeScript to `dist/` and copies the SQL migration to `dist/src/storage/migrations/`, where the compiled database module loads it relative to its own location. Run a full build after changing a migration. `npm run dev` runs the TypeScript compiler in watch mode. Run the compiled service in its own terminal when you want to exercise a change. [TypeScript configuration](../tsconfig.json) · [Build and watch commands](../package.json) · [Migration loading](../src/storage/database.ts)
+`npm run build` compiles TypeScript to `dist/` and copies the SQL migrations to `dist/src/storage/migrations/`, where the compiled database module loads them relative to its own location. Run a full build after changing a migration. `npm run dev` runs the TypeScript compiler in watch mode. Run the compiled service in its own terminal when you want to exercise a change. [TypeScript configuration](../tsconfig.json) · [Build and watch commands](../package.json) · [Migration loading](../src/storage/database.ts)
 
 ## Configure and start the FCC
 
@@ -110,9 +110,36 @@ curl --fail http://127.0.0.1:7080/diagnostics
 
 The service signals its workers to stop on `SIGTERM` or `SIGINT`, waits for them, closes the serial handle and HTTP listener, then closes SQLite. The unit restarts failed processes after 3 seconds and gives a stop operation up to 15 seconds. If rolling back during a deployment, stop the service before switching the application files, preserve the current ledger and configuration, confirm the prior build accepts its schema version, then verify the same ledger and fresh polls after starting. A database restore has its own reconciliation procedure. [Service lifecycle](../src/server.ts) · [Restart and stop settings](../deploy/dispensers-fcc.service) · [systemd service settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
 
+To roll back a schema version 3 database, stop the FCC and take a verified backup. Set `ledger` to the station's configured database path and run the command for the schema the older build expects before starting it. [Backup procedure](../README.md#back-up-restore-and-reconcile-counters)
+
+For a build that requires schema version 2, run the following.
+
+```sh
+sqlite3 -bail "$ledger" <<'SQL'
+PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+ALTER TABLE transactions RENAME TO "transaction";
+PRAGMA user_version = 2;
+COMMIT;
+SQL
+```
+
+For a build that requires schema version 1, run the following.
+
+```sh
+sqlite3 -bail "$ledger" <<'SQL'
+PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+ALTER TABLE transactions RENAME TO sales;
+ALTER TABLE pts_controller RENAME TO ledger_identity;
+PRAGMA user_version = 1;
+COMMIT;
+SQL
+```
+
 ## Protect and inspect the ledger
 
-SQLite stores each sale’s dispenser frame and measurement text, mapping at capture, allocated PTS identifiers, exact outgoing JSON and the two independent states of dispenser release and PTS delivery. Startup requires foreign keys, WAL mode and `synchronous=FULL`. A new ledger is migrated to schema version 1 and bound to the configured PTS identity. A different identity or unsupported schema fails startup. Keep the ledger on local persistent station storage with a writable parent directory for its WAL and shared-memory files. [Ledger initialization](../src/storage/database.ts) · [SQL schema](../src/storage/migrations/001-create-sales.sql) · [SQLite WAL requirements](https://sqlite.org/wal.html)
+SQLite stores each sale’s dispenser frame and measurement text, mapping at capture, allocated PTS identifiers, exact outgoing JSON and the two independent states of dispenser release and PTS delivery. Startup requires foreign keys, WAL mode and `synchronous=FULL`. Startup upgrades new databases and databases at version 1 or 2 to schema version 3, which stores the PTS controller ID in `pts_controller` and sales in `transactions`. A different identity or unsupported schema fails startup. Keep the ledger on local persistent station storage with a writable parent directory for its WAL and shared-memory files. [Ledger initialization](../src/storage/database.ts) · [Original SQL schema](../src/storage/migrations/001-create-sales.sql) · [Current table rename](../src/storage/migrations/003-rename-transactions.sql) · [SQLite WAL requirements](https://sqlite.org/wal.html)
 
 For basic incident triage, open the ledger read-only through the SQLite CLI. The first query shows capture, release and delivery state for recent sales. The second shows the oldest pending row per pump. A head waiting for its next retry holds later sales of that pump while eligible heads on other pumps can proceed. Keep the database and raw upload evidence private. [Delivery selection and state updates](../src/storage/sales-store.ts) · [SQLite CLI](https://sqlite.org/cli.html)
 
@@ -121,12 +148,12 @@ ledger=/var/lib/dispensers-fcc/fcc.sqlite
 sqlite3 -readonly -header -column "$ledger" <<'SQL'
 SELECT id AS sale_id, address, source_id_raw, pump, end_local,
        release_state, delivery_state, attempt_count
-FROM sales ORDER BY id DESC LIMIT 10;
+FROM transactions ORDER BY id DESC LIMIT 10;
 
 SELECT s.id AS sale_id, s.pump, s.next_attempt_at, s.last_error
-FROM sales AS s
+FROM transactions AS s
 JOIN (
-  SELECT MIN(id) AS id FROM sales WHERE delivery_state = 'pending' GROUP BY pump
+  SELECT MIN(id) AS id FROM transactions WHERE delivery_state = 'pending' GROUP BY pump
 ) AS heads ON s.id = heads.id
 ORDER BY s.pump;
 SQL

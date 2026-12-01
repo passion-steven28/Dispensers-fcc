@@ -16,13 +16,14 @@ export interface Frame {
   raw: string;
 }
 
-function checksum(body: Uint8Array): string {
+function checksum(body: Uint8Array, includesFinalPipe: boolean): string {
   let xor = 0;
   for (const byte of body) xor ^= byte;
+  if (includesFinalPipe) xor ^= PIPE;
   return xor.toString(16).toUpperCase().padStart(2, '0');
 }
 
-export function encodeRequest(address: string, command: RequestCommand, data = ''): Buffer {
+export function encodeRequest(address: string, command: RequestCommand, data = '', includesFinalPipe = false): Buffer {
   if (!/^\d{2}$/.test(address) || address === '00') {
     throw new Error('Dispenser address must be 01 through 99');
   }
@@ -39,7 +40,8 @@ export function encodeRequest(address: string, command: RequestCommand, data = '
   }
   const body = address + '|' + command + '|' + data;
   if (body.length + 6 > MAX_FRAME_BYTES) throw new Error('Request exceeds maximum frame length');
-  return Buffer.from(':' + body + '|' + checksum(Buffer.from(body, 'ascii')) + '\r\n', 'ascii');
+  const check = checksum(Buffer.from(body, 'ascii'), includesFinalPipe);
+  return Buffer.from(':' + body + '|' + check + '\r\n', 'ascii');
 }
 
 export class FrameDecoder {
@@ -51,6 +53,7 @@ export class FrameDecoder {
     private readonly onDiscard?: (reason: string, bytes: Buffer) => void,
     private readonly onUnframed?: (bytes: Buffer) => void,
     private readonly acceptLiteralCrlf = false,
+    private readonly includesFinalPipe?: (address: string) => boolean,
   ) {}
 
   private get partialFrame(): Buffer {
@@ -73,7 +76,7 @@ export class FrameDecoder {
       const fields = framePattern.exec(this.buffer.toString('ascii', 0, this.length - typedCRLF.length));
       if (fields) {
         reason = 'literal line ending (5C 72 5C 6E), send CR LF bytes (0D 0A)';
-        const mismatch = this.checksumMismatch(fields[4], typedCRLF.length);
+        const mismatch = this.checksumMismatch(fields[1], fields[4], typedCRLF.length);
         if (mismatch) reason += '. ' + mismatch;
       }
     }
@@ -134,7 +137,7 @@ export class FrameDecoder {
       this.discard(content.endsWith('|CHK') ? 'Missing checksum (received CHK placeholder)' : 'Malformed dispenser frame');
       return;
     }
-    const mismatch = this.checksumMismatch(fields[4], endingBytes);
+    const mismatch = this.checksumMismatch(fields[1], fields[4], endingBytes);
     if (mismatch) {
       this.discard(mismatch);
       return;
@@ -143,9 +146,10 @@ export class FrameDecoder {
     return { address: fields[1], command: fields[2], data: fields[3], raw };
   }
 
-  private checksumMismatch(received: string, endingBytes: number): string | undefined {
-    // Page 4 checks the bytes between the colon and the final |XX, excluding both.
-    const expected = checksum(this.buffer.subarray(1, this.length - endingBytes - 3));
+  private checksumMismatch(address: string, received: string, endingBytes: number): string | undefined {
+    // Page 4 defines the checksum body between the colon and the final |XX.
+    const body = this.buffer.subarray(1, this.length - endingBytes - 3);
+    const expected = checksum(body, this.includesFinalPipe?.(address) ?? false);
     if (received !== expected) return 'Frame checksum mismatch (received ' + received + ', expected ' + expected + ')';
   }
 }

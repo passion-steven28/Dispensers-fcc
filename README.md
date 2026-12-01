@@ -276,14 +276,14 @@ snapshot=$(mktemp -d "$backup_root/fcc-XXXXXXXX")
 backup="$snapshot/fcc.sqlite"
 sqlite3 -readonly "$ledger" ".timeout 5000" ".backup '$backup'"
 test "$(sqlite3 -readonly "$backup" 'PRAGMA integrity_check')" = ok
-sqlite3 -readonly "$backup" "SELECT pts_id FROM ledger_identity; SELECT count(*) AS pending FROM sales WHERE delivery_state = 'pending';"
+sqlite3 -readonly "$backup" "SELECT pts_id FROM pts_controller; SELECT count(*) AS pending FROM transactions WHERE delivery_state = 'pending';"
 ```
 
 For a restore drill, use an isolated test identity, an isolated receiver and a test bus. Take the receiver offline, finish a sale, wait for its dispenser to return to idle and record the local `saleId` from diagnostics. Take the backup above while this sale is pending. Stop the source FCC and keep it stopped through replay. With `ledger`, `snapshot` and `backup` still set to the drill's paths, run the following with the observed ID.
 
 ```sh
 sale_id=1 # Replace with the observed local capture ID
-proof="SELECT id,pts_id,pump,address,hex(source_id_raw),hex(body) FROM sales WHERE id=$sale_id AND delivery_state='pending';"
+proof="SELECT id,pts_id,pump,address,hex(source_id_raw),hex(body) FROM transactions WHERE id=$sale_id AND delivery_state='pending';"
 sqlite3 -readonly "$ledger" "$proof" > "$snapshot/source-proof"
 test -s "$snapshot/source-proof"
 restore_dir=$(mktemp -d "$snapshot/restore-XXXXXXXX")
@@ -296,11 +296,11 @@ cmp "$snapshot/source-proof" "$restore_dir/restored-proof"
 
 Start one FCC against the restored database using the same test identity, the isolated receiver URL and a writable restore directory. Bring the receiver online, verify one matching business sale and check the queue drains. During production recovery, stop the original instance, preserve the latest database and WAL files together, and reconcile captures since the backup with receipts and receiver history before enabling the replacement. Transfer the verified database and configuration to the replacement host with correct service ownership. Keep a single active writer and transmitter for the station identity.
 
-For a dispenser replacement or counter reset, record the old address, last acknowledged original dispenser ID, local capture ID, totalizer and last receipt. The FCC's local `sales.id` and the dispenser's per-address counter are separate sequences. Inspect the occupied source range using numeric-text order so large counters remain exact.
+For a dispenser replacement or counter reset, record the old address, last acknowledged original dispenser ID, local capture ID, totalizer and last receipt. The FCC's local `transactions.id` and the dispenser's per-address counter are separate sequences. Inspect the occupied source range using numeric-text order so large counters remain exact.
 
 ```sql
 SELECT id, address, source_id_raw, end_local, total_volume
-FROM sales WHERE address = '01'
+FROM transactions WHERE address = '01'
 ORDER BY length(source_id_normalized) DESC, source_id_normalized DESC LIMIT 1;
 ```
 

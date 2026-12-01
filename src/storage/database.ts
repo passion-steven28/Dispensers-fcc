@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
+const migrations = [
+  new URL('./migrations/001-create-sales.sql', import.meta.url),
+  new URL('./migrations/002-rename-tables.sql', import.meta.url),
+  new URL('./migrations/003-rename-transactions.sql', import.meta.url),
+];
+
 export function immediateTransaction<T>(db: DatabaseSync, work: () => T): T {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -16,9 +22,9 @@ export function immediateTransaction<T>(db: DatabaseSync, work: () => T): T {
 
 /** Called inside a write transaction so two identities cannot claim the same empty ledger. */
 export function bindLedgerIdentity(db: DatabaseSync, ptsId: string): void {
-  const row = db.prepare('SELECT pts_id FROM ledger_identity WHERE singleton = 1').get();
+  const row = db.prepare('SELECT pts_id FROM pts_controller WHERE singleton = 1').get();
   if (!row) {
-    db.prepare('INSERT INTO ledger_identity (singleton, pts_id) VALUES (1, ?)').run(ptsId);
+    db.prepare('INSERT INTO pts_controller (singleton, pts_id) VALUES (1, ?)').run(ptsId);
   } else if (row.pts_id !== ptsId) {
     throw new Error('Ledger controller identity differs from configured PTS_ID');
   }
@@ -35,12 +41,12 @@ export function openLedger(path: string, ptsId?: string): DatabaseSync {
     }
     immediateTransaction(db, () => {
       const version = db.prepare('PRAGMA user_version').get()?.user_version;
-      if (version === 0) {
-        const migration = new URL('./migrations/001-create-sales.sql', import.meta.url);
-        db.exec(readFileSync(migration, 'utf8'));
-        db.exec('PRAGMA user_version = 1');
-      } else if (version !== 1) {
+      if (typeof version !== 'number' || version < 0 || version > migrations.length) {
         throw new Error('Unsupported ledger schema version ' + version);
+      }
+      if (version < migrations.length) {
+        for (const migration of migrations.slice(version)) db.exec(readFileSync(migration, 'utf8'));
+        db.exec('PRAGMA user_version = ' + migrations.length);
       }
       if (ptsId !== undefined) bindLedgerIdentity(db, ptsId);
     });

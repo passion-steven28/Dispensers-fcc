@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -105,20 +105,63 @@ test('built module migrates outside the source directory and checks identity bef
     console.log(JSON.stringify(['user_version','journal_mode','synchronous'].map(name => db.prepare('PRAGMA ' + name).get()[name])));
     db.close();
   `, path], { cwd: tmpdir(), encoding: 'utf8' });
-  assert.deepEqual(JSON.parse(result), [1, 'wal', 2]);
+  assert.deepEqual(JSON.parse(result), [3, 'wal', 2]);
   assert.throws(() => openLedger(path, 'B001'), /identity/i);
   const db = openLedger(path, 'FCC001');
-  db.exec('PRAGMA user_version = 2');
+  db.exec('PRAGMA user_version = 4');
   db.close();
   assert.throws(() => openLedger(path), /version/i);
 });
+
+for (const version of [1, 2]) {
+  test('migrates from schema v' + version + ' and resumes a pending upload with its original data', t => {
+    const path = ledgerPath(t);
+    const sale = parseSale(fixture);
+    const body = buildEnvelope(sale, mapping, captureConfig.ptsId, 17, 1050) + '\n';
+    let original;
+    {
+      using db = new DatabaseSync(path);
+      db.exec(readFileSync(new URL('../src/storage/migrations/001-create-sales.sql', import.meta.url), 'utf8'));
+      db.prepare('INSERT INTO ledger_identity (singleton, pts_id) VALUES (1, ?)').run(captureConfig.ptsId);
+      db.prepare(`
+        INSERT INTO sales (id, pts_id, address, source_id_raw, source_id_normalized, raw_frame, end_local,
+          volume, price, amount, total_volume, pump, nozzle, fuel_grade_id, fuel_grade_name, pts_transaction,
+          packet_id, body, captured_at, release_state, released_at, attempt_count, next_attempt_at, last_error)
+        VALUES (17, ?, '01', '1050', '1050', ?, ?, ?, ?, ?, ?, 1, 1, 1, 'CNG', 1050,
+          17, ?, 1, 'confirmed', 2, 2, 1000, 'offline')
+      `).run(captureConfig.ptsId, sale.rawFrame, sale.dateTime, sale.volume, sale.price, sale.amount, sale.totalVolume, body);
+      if (version === 2) {
+        db.exec(readFileSync(new URL('../src/storage/migrations/002-rename-tables.sql', import.meta.url), 'utf8'));
+      }
+      db.exec('PRAGMA user_version = ' + version);
+      original = db.prepare(version === 1 ? 'SELECT * FROM sales' : 'SELECT * FROM "transaction"').get();
+    }
+
+    using db = openLedger(path, captureConfig.ptsId);
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
+    assert.deepEqual(tables.map(row => row.name), ['pts_controller', 'transactions']);
+    assert.equal(db.prepare('SELECT pts_id FROM pts_controller').get()?.pts_id, captureConfig.ptsId);
+    assert.deepEqual(db.prepare('SELECT * FROM transactions').get(), original);
+    assert.equal(db.prepare('PRAGMA foreign_key_list(transactions)').get()?.table, 'pts_controller');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    const indexes = db.prepare('PRAGMA index_list(transactions)').all();
+    assert.deepEqual(indexes.filter(row => row.partial === 1).map(row => row.name).sort(), [
+      'sales_pending_by_pump', 'sales_pending_release',
+    ]);
+    const store = new SalesStore(db);
+    assert.deepEqual(store.capture(sale, mapping, captureConfig.ptsId), { saleId: 17, isReplay: true });
+    assert.equal(store.beginDelivery(999), undefined);
+    assert.deepEqual(store.beginDelivery(1000), { id: 17, pump: 1, body, attempt: 3 });
+  });
+}
 
 test('replays normalized facts across restart and keeps the original envelope, mapping and source bytes', t => {
   const path = ledgerPath(t);
   let db = openLedger(path);
   const sale = record(data.replace('ID=1050', 'ID=001050').replace('12.64', '012.640'));
   assert.deepEqual(captureFrame(new SalesStore(db), sale, captureConfig), { saleId: 1, ackToken: '001050' });
-  const original = db.prepare('SELECT * FROM sales').get()!;
+  const original = db.prepare('SELECT * FROM transactions').get()!;
   assert.equal(original.source_id_raw, '001050');
   assert.equal(original.volume, '012.640');
   assert.equal(original.raw_frame, sale.raw);
@@ -132,9 +175,9 @@ test('replays normalized facts across restart and keeps the original envelope, m
     const changedMapping = { ...mapping, fuelGradeName: 'New grade', fuelGradeId: 9 };
     assert.deepEqual(store.capture(parseSale(fixture), changedMapping, captureConfig.ptsId), { saleId: 1, isReplay: true });
     assert.throws(() => captureFrame(store, record(data.replace('4058', '4059')), captureConfig), /conflict/i);
-    assert.deepEqual(db.prepare('SELECT * FROM sales').all(), [original]);
+    assert.deepEqual(db.prepare('SELECT * FROM transactions').all(), [original]);
     assert.deepEqual(captureFrame(store, record(data, '02'), captureConfig), { saleId: 2, ackToken: '1050' });
-    assert.deepEqual(db.prepare('SELECT pts_transaction FROM sales ORDER BY id').all().map(r => r.pts_transaction), [1050, 1050]);
+    assert.deepEqual(db.prepare('SELECT pts_transaction FROM transactions ORDER BY id').all().map(r => r.pts_transaction), [1050, 1050]);
     assert.throws(() => store.capture(parseSale(fixture), mapping, 'ABC'), /identity/i);
   } finally { db.close(); }
 });
@@ -146,20 +189,20 @@ test('allocates receiver keys for oversized IDs and collisions, and wraps packet
   const large = record(data.replace('1050', longId));
   const captured = captureFrame(store, large, captureConfig);
   assert.equal(captured.ackToken, longId);
-  assert.equal(db.prepare('SELECT pts_transaction FROM sales').get()!.pts_transaction, 1);
+  assert.equal(db.prepare('SELECT pts_transaction FROM transactions').get()!.pts_transaction, 1);
   assert.deepEqual(store.capture(parseSale(large), mapping, captureConfig.ptsId), { saleId: 1, isReplay: true });
-  db.exec('UPDATE sales SET id = 65535');
+  db.exec('UPDATE transactions SET id = 65535');
   const collision = record(data.replace('ID=1050', 'ID=001'));
   assert.deepEqual(captureFrame(store, collision, captureConfig), { saleId: 65536, ackToken: '001' });
-  const next = db.prepare('SELECT * FROM sales WHERE id = 65536').get()!;
+  const next = db.prepare('SELECT * FROM transactions WHERE id = 65536').get()!;
   assert.equal(next.pts_transaction, 2);
   assert.equal(next.packet_id, 1);
   assert.equal(next.release_state, 'pending');
-  assert.equal(db.prepare('SELECT release_state FROM sales WHERE id = 65535').get()!.release_state, 'observed');
+  assert.equal(db.prepare('SELECT release_state FROM transactions WHERE id = 65535').get()!.release_state, 'observed');
   assert.equal(captureFrame(store, collision, captureConfig).saleId, 65536);
   store.confirmRelease(65536);
   store.observeRelease(captureConfig.ptsId, '01');
-  const released = db.prepare('SELECT * FROM sales WHERE id = 65536').get()!;
+  const released = db.prepare('SELECT * FROM transactions WHERE id = 65536').get()!;
   assert.equal(released.release_state, 'confirmed');
   assert.equal(typeof released.released_at, 'number');
   assert.equal(released.delivery_state, 'pending');
@@ -172,32 +215,32 @@ for (const fault of ['write', 'commit', 'full']) {
     const store = new SalesStore(db);
     captureFrame(store, fixture, captureConfig);
     const second = record(data.replace('ID=1050', 'ID=1051'));
-    const original = db.prepare('SELECT * FROM sales').get();
+    const original = db.prepare('SELECT * FROM transactions').get();
     let expected: RegExp;
     if (fault === 'write') {
-      db.exec("CREATE TEMP TRIGGER inject AFTER INSERT ON sales BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
+      db.exec("CREATE TEMP TRIGGER inject AFTER INSERT ON transactions BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
       expected = /test write failure/;
     } else if (fault === 'commit') {
       db.exec(`CREATE TABLE parent (id INTEGER PRIMARY KEY);
         CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
-        CREATE TEMP TRIGGER inject AFTER INSERT ON sales BEGIN INSERT INTO child VALUES (1); END`);
+        CREATE TEMP TRIGGER inject AFTER INSERT ON transactions BEGIN INSERT INTO child VALUES (1); END`);
       expected = /FOREIGN KEY/;
     } else {
       db.exec('CREATE TABLE pressure (data BLOB)');
       const pageCount = db.prepare('PRAGMA page_count').get()!.page_count;
       db.exec('PRAGMA max_page_count = ' + pageCount);
-      db.exec('CREATE TEMP TRIGGER inject AFTER INSERT ON sales BEGIN INSERT INTO pressure VALUES (zeroblob(1048576)); END');
+      db.exec('CREATE TEMP TRIGGER inject AFTER INSERT ON transactions BEGIN INSERT INTO pressure VALUES (zeroblob(1048576)); END');
       expected = /database or disk is full/i;
     }
     assert.throws(() => captureFrame(store, second, captureConfig), expected);
     assert.equal(db.isTransaction, false);
     using observer = new DatabaseSync(path, { readOnly: true });
-    assert.deepEqual(observer.prepare('SELECT * FROM sales').all(), [original]);
+    assert.deepEqual(observer.prepare('SELECT * FROM transactions').all(), [original]);
     db.exec('DROP TRIGGER inject');
     const result = captureFrame(store, second, captureConfig);
     assert.equal(result.saleId, 2);
     store.observeRelease(captureConfig.ptsId, '01');
-    assert.deepEqual(observer.prepare('SELECT release_state FROM sales ORDER BY id').all().map(r => r.release_state), ['observed', 'observed']);
+    assert.deepEqual(observer.prepare('SELECT release_state FROM transactions ORDER BY id').all().map(r => r.release_state), ['observed', 'observed']);
   });
 }
 
@@ -207,7 +250,7 @@ test('refuses a sale when all receiver numbers for this pump and second are occu
   db.exec(`WITH RECURSIVE numbers(n) AS (
       VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 65535
     )
-    INSERT INTO sales (id, pts_id, address, source_id_raw, source_id_normalized, raw_frame, end_local,
+    INSERT INTO transactions (id, pts_id, address, source_id_raw, source_id_normalized, raw_frame, end_local,
       volume, price, amount, total_volume, pump, nozzle, fuel_grade_id, fuel_grade_name, pts_transaction,
       packet_id, body, captured_at, release_state)
     SELECT n, 'FCC001', '01', CAST(n AS TEXT), CAST(n AS TEXT), '', '2025-02-15T11:30:45',
@@ -215,7 +258,7 @@ test('refuses a sale when all receiver numbers for this pump and second are occu
   const store = new SalesStore(db);
   const fresh = data.replace('ID=1050', 'ID=100000');
   assert.throws(() => captureFrame(store, record(fresh), captureConfig), /exhausted/i);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sales').get()!.n, 65535);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM transactions').get()!.n, 65535);
   assert.equal(captureFrame(store, record(fresh.replace('113045', '113046')), captureConfig).saleId, 65536);
 });
 

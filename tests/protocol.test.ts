@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { encodeRequest, FrameDecoder, type RequestCommand } from '../src/serial/protocol.js';
 import { SerialBus } from '../src/serial/port.js';
-import { TestPort, wire, type Callback } from './fixtures/serial.js';
+import { config, TestPort, wire, type Callback } from './fixtures/serial.js';
 
 const fueling = ':01|STATUS|02|17\r\n';
 const completed = ':02|STATUS|03|15\r\n';
@@ -83,6 +83,38 @@ test('rejects malformed or unsupported requests at the wire boundary', () => {
 });
 
 const device = { serialPort: 'fixture', serialBaud: 19200 };
+
+test('uses the configured final-pipe checksum throughout a dispenser exchange', async t => {
+  const transaction = 'TXN_ID=1050;DATE=250215;TIME=113045;VOL=12.64;PRICE=321;AMT=4058;TOT_VOL=1538970.98;';
+  const exchanges = [
+    { address: '11', command: 'STATUS', data: '', request: ':11|STATUS||68\r\n',
+      response: ':11|STATUS|01|15\r\n:11|STATUS|03|6B\r\n', replyData: '03' },
+    { address: '11', command: 'GET_TXN', data: '', request: ':11|GET_TXN||37\r\n',
+      response: ':11|TXN|' + transaction + '|23\\r\\n', replyData: transaction },
+    { address: '11', command: 'ACK_TXN', data: 'TXN_ID=1050', request: ':11|ACK_TXN|TXN_ID=1050|01\r\n',
+      response: ':11|ACK_OK||6E\r\n', replyData: '' },
+    { address: '01', command: 'STATUS', data: '', request: ':01|STATUS||15\r\n',
+      response: fueling, replyData: '02' },
+  ] as const;
+  const port = new TestPort(() => {});
+  let index = 0;
+  port.write = (bytes, callback) => {
+    const { request, response } = exchanges[index++];
+    assert.deepEqual(bytes, Buffer.from(request));
+    port.emit('data', Buffer.from(response));
+    callback();
+  };
+  const configuredDevice = {
+    ...device, serialAcceptLiteralCrlf: true,
+    mappings: [...config.mappings, { ...config.mappings[0], address: '11', pump: 11, checksumIncludesFinalPipe: true }],
+  };
+  const bus = new SerialBus(configuredDevice, { createPort: () => port });
+  t.after(() => bus.close());
+  const signal = new AbortController().signal;
+  for (const { address, command, data, replyData } of exchanges) {
+    assert.equal((await bus.exchange(address, command, data, signal)).data, replyData);
+  }
+});
 
 test('matches before write, skips echoes and unrelated frames, and waits for the hardware drain', async t => {
   let start!: () => void;

@@ -8,6 +8,7 @@ export interface PumpMapping {
   nozzle: number;
   fuelGradeId: number;
   fuelGradeName: string;
+  checksumIncludesFinalPipe?: boolean;
 }
 
 export interface Config {
@@ -39,7 +40,7 @@ function readStation(path: string): unknown {
 }
 
 function validateMappings(mappings: unknown): PumpMapping[] {
-  if (!Array.isArray(mappings) || mappings.length !== 3) {
+  if (!Array.isArray(mappings) || mappings.length < 2) {
     throw new Error('STATION_CONFIG requires exactly three mappings');
   }
   const addresses = new Set<string>();
@@ -61,10 +62,16 @@ function validateMappings(mappings: unknown): PumpMapping[] {
     if (Buffer.byteLength(JSON.stringify(fuelGradeName)) > MAX_ENVELOPE_BYTES - 1024) {
       throw new Error('Mapping fuelGradeName exceeds 255 KiB as a JSON string');
     }
-    return {
+    const { checksumIncludesFinalPipe } = data;
+    if (checksumIncludesFinalPipe !== undefined && typeof checksumIncludesFinalPipe !== 'boolean') {
+      throw new Error('Mapping checksumIncludesFinalPipe must be a boolean');
+    }
+    const mapping: PumpMapping = {
       address, pump, nozzle: integer(data.nozzle, 'nozzle', 6),
       fuelGradeId: integer(data.fuelGradeId, 'fuelGradeId', Number.MAX_SAFE_INTEGER), fuelGradeName,
     };
+    if (checksumIncludesFinalPipe !== undefined) mapping.checksumIncludesFinalPipe = checksumIncludesFinalPipe;
+    return mapping;
   });
 }
 

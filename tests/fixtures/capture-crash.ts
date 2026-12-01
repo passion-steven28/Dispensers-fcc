@@ -14,7 +14,7 @@ function barrier() {
 }
 if (point === 'uncommitted') {
   db.function('hold_capture', barrier);
-  db.exec('CREATE TEMP TRIGGER hold AFTER INSERT ON sales BEGIN SELECT hold_capture(); END');
+  db.exec('CREATE TEMP TRIGGER hold AFTER INSERT ON transactions BEGIN SELECT hold_capture(); END');
 }
 const port = new TestPort((request, p) => {
   if (request.command === 'STATUS') p.reply('01', 'STATUS', '03');

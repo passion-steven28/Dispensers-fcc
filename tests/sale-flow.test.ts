@@ -238,7 +238,7 @@ test('service stops an in-flight upload, reopens its ledger and identifies the r
     assert.equal(port.isOpen, false);
     {
       using db = new DatabaseSync(path, { readOnly: true });
-      const row = db.prepare('SELECT body, delivery_state, next_attempt_at FROM sales').get()!;
+      const row = db.prepare('SELECT body, delivery_state, next_attempt_at FROM transactions').get()!;
       assert.equal(row.delivery_state, 'pending');
       assert.equal(row.body, requests[0]);
       assert.equal(row.next_attempt_at, 0);
@@ -302,7 +302,7 @@ test('compiled FCC starts from an external working directory with a temporary le
     assert.equal(diagnostics.serialConnected, false);
     assert.equal(diagnostics.pendingCount, 0);
     using db = new DatabaseSync(path, { readOnly: true });
-    assert.equal(db.prepare('SELECT pts_id FROM ledger_identity').get()?.pts_id, settings.ptsId);
+    assert.equal(db.prepare('SELECT pts_id FROM pts_controller').get()?.pts_id, settings.ptsId);
   } finally {
     child.kill('SIGTERM');
     try {
@@ -323,7 +323,7 @@ test('idle and fueling only poll, completion makes a committed sale visible at t
     if (command === 'STATUS') p.reply(address, 'STATUS', address);
     if (command === 'GET_TXN') p.reply(address, 'TXN', saleData);
     if (command === 'ACK_TXN') {
-      const pending = reader.prepare('SELECT body, delivery_state, release_state FROM sales').get()!;
+      const pending = reader.prepare('SELECT body, delivery_state, release_state FROM transactions').get()!;
       assert.equal(pending.delivery_state, 'pending');
       assert.equal(pending.release_state, 'pending');
       frozen = String(pending.body);
@@ -336,8 +336,8 @@ test('idle and fueling only poll, completion makes a committed sale visible at t
   assert.deepEqual(port.writes.map(f => [f.address, f.command]), [
     ['01','STATUS'], ['02','STATUS'], ['03','STATUS'], ['03','GET_TXN'], ['03','ACK_TXN'],
   ]);
-  assert.equal(reader.prepare('SELECT body FROM sales').get()?.body, frozen);
-  assert.equal(reader.prepare('SELECT release_state FROM sales').get()?.release_state, 'confirmed');
+  assert.equal(reader.prepare('SELECT body FROM transactions').get()?.body, frozen);
+  assert.equal(reader.prepare('SELECT release_state FROM transactions').get()?.release_state, 'confirmed');
 });
 
 test('an oversized envelope holds the dispenser on both capture and replay', async t => {
@@ -348,17 +348,17 @@ test('an oversized envelope holds the dispenser on both capture and replay', asy
   });
   const first = { ...config.mappings[0], fuelGradeName: 'é'.repeat(128 * 1024) };
   await assert.rejects(pollOnce('01', bus, store, { ...config, mappings: [first] }, signal), /256 KiB/);
-  assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM sales').get()?.n, 0);
+  assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM transactions').get()?.n, 0);
 
   // Recreate a pre-upgrade ledger with a frozen oversized body and unconfirmed release.
   await pollOnce('01', bus, store, config, signal);
-  const original = String(reader.prepare('SELECT body FROM sales').get()!.body);
+  const original = String(reader.prepare('SELECT body FROM transactions').get()!.body);
   const oversized = original.replace('"CNG"', JSON.stringify(first.fuelGradeName));
   assert.ok(Buffer.byteLength(oversized) > 256 * 1024);
-  db.prepare("UPDATE sales SET body = ?, release_state = 'pending', released_at = NULL").run(oversized);
+  db.prepare("UPDATE transactions SET body = ?, release_state = 'pending', released_at = NULL").run(oversized);
   await assert.rejects(pollOnce('01', bus, store, config, signal), /256 KiB/);
   assert.deepEqual(port.writes.map(f => f.command), ['STATUS', 'GET_TXN', 'STATUS', 'GET_TXN', 'ACK_TXN', 'STATUS', 'GET_TXN']);
-  assert.equal(reader.prepare("SELECT body FROM sales WHERE release_state = 'pending'").get()?.body, oversized);
+  assert.equal(reader.prepare("SELECT body FROM transactions WHERE release_state = 'pending'").get()?.body, oversized);
 });
 
 for (const failure of ['silent', 'invalid', 'commit']) {
@@ -372,12 +372,12 @@ for (const failure of ['silent', 'invalid', 'commit']) {
       p.reply(address, command === 'STATUS' ? 'STATUS' : 'TXN', command === 'STATUS' ? '03' : failure === 'invalid' ? 'TXN_ID=1;' : saleData);
     });
     if (failure === 'commit') db.exec(`
-      CREATE TABLE test_fk (id INTEGER REFERENCES sales(id) DEFERRABLE INITIALLY DEFERRED);
-      CREATE TEMP TRIGGER fail AFTER INSERT ON sales BEGIN INSERT INTO test_fk VALUES (-1); END;
+      CREATE TABLE test_fk (id INTEGER REFERENCES transactions(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER fail AFTER INSERT ON transactions BEGIN INSERT INTO test_fk VALUES (-1); END;
     `);
     await runPoller(bus, store, config, ctl.signal, { state, intervalMs: 1 });
     assert.equal(port.writes.some(f => f.command === 'ACK_TXN'), false);
-    assert.equal(reader.prepare('SELECT count(*) AS n FROM sales').get()?.n, 0);
+    assert.equal(reader.prepare('SELECT count(*) AS n FROM transactions').get()?.n, 0);
     const [first, second] = state.snapshot();
     assert.match(first.lastError ?? '', /deadline|Missing|FOREIGN KEY/i);
     assert.equal(first.status, failure === 'silent' ? null : '03');
@@ -395,13 +395,13 @@ for (const outcome of ['identical', 'idle', 'fueling', 'newer']) {
       if (command === 'ACK_TXN' && pass === 2) p.reply(address, 'ACK_OK', '');
     });
     await assert.rejects(pollOnce('01', bus, store, config, signal), /deadline/i);
-    const first = reader.prepare('SELECT body, release_state FROM sales').get()!;
+    const first = reader.prepare('SELECT body, release_state FROM transactions').get()!;
     assert.equal(first.release_state, 'pending');
     pass++;
     await pollOnce('01', bus, store, config, signal);
     const acks = port.writes.filter(f => f.command === 'ACK_TXN').map(f => f.data);
     assert.deepEqual(acks, ['TXN_ID=0001050', ...(outcome === 'identical' ? ['TXN_ID=0001050'] : outcome === 'newer' ? ['TXN_ID=0001051'] : [])]);
-    const rows = reader.prepare('SELECT body, release_state FROM sales ORDER BY id').all();
+    const rows = reader.prepare('SELECT body, release_state FROM transactions ORDER BY id').all();
     assert.equal(rows.length, outcome === 'newer' ? 2 : 1);
     assert.equal(rows[0].body, first.body);
     assert.equal(rows[0].release_state, outcome === 'identical' ? 'confirmed' : 'observed');
@@ -409,18 +409,18 @@ for (const outcome of ['identical', 'idle', 'fueling', 'newer']) {
   });
 }
 
-test('scheduled turns start 500 ms apart and a long turn never creates a catch-up burst', async t => {
+test('scheduled turns start two seconds apart and a long turn never creates a catch-up burst', async t => {
   const ctl = new AbortController();
   let now = 0;
   const starts: number[] = [];
   const { store, bus } = setup(t, ({ address }, p) => {
     starts.push(now);
     if (starts.length === 5) { ctl.abort(); return; }
-    now += starts.length === 2 ? 1700 : 23;
+    now += starts.length === 2 ? 2700 : 23;
     p.reply(address, 'STATUS', '01');
   });
   await runPoller(bus, store, config, ctl.signal, { now: () => now, sleep: async ms => { now += ms; } });
-  assert.deepEqual(starts, [0, 500, 2200, 2700, 3200]);
+  assert.deepEqual(starts, [0, 2000, 4700, 6700, 8700]);
 });
 
 test('disconnection at ACK retains the frozen payload and resumes from STATUS on a replacement handle', async t => {
@@ -440,14 +440,14 @@ test('disconnection at ACK retains the frozen payload and resumes from STATUS on
   const bus = new SerialBus(device, { createPort: () => ports.shift()! });
   t.after(() => bus.close());
   await assert.rejects(pollOnce('01', bus, store, config, signal), /disconnected/);
-  const before = reader.prepare('SELECT body FROM sales WHERE release_state = ?').get('pending');
+  const before = reader.prepare('SELECT body FROM transactions WHERE release_state = ?').get('pending');
   assert.ok(before);
   assert.equal(bus.connected, false);
   now = 1001;
   await pollOnce('01', bus, store, config, signal);
   assert.equal(bus.connected, true);
   assert.deepEqual(replacement.writes.map(f => f.command), ['STATUS', 'GET_TXN', 'ACK_TXN']);
-  const rows = reader.prepare('SELECT body, release_state, delivery_state FROM sales').all();
+  const rows = reader.prepare('SELECT body, release_state, delivery_state FROM transactions').all();
   assert.equal(rows.length, 1);
   assert.equal(rows[0].body, before.body);
   assert.equal(rows[0].release_state, 'confirmed');
@@ -469,7 +469,7 @@ for (const point of ['uncommitted', 'committed']) {
       ]);
       assert.equal(String(message), 'barrier\n');
       const outside = new DatabaseSync(path, { readOnly: true });
-      try { assert.equal(outside.prepare('SELECT count(*) AS n FROM sales').get()?.n, point === 'committed' ? 1 : 0); }
+      try { assert.equal(outside.prepare('SELECT count(*) AS n FROM transactions').get()?.n, point === 'committed' ? 1 : 0); }
       finally { outside.close(); }
     } finally {
       child.kill('SIGKILL');
@@ -485,11 +485,11 @@ for (const point of ['uncommitted', 'committed']) {
         p.reply(address, 'ACK_OK', '');
       }
     }, path);
-    const before = reader.prepare('SELECT body FROM sales').get();
+    const before = reader.prepare('SELECT body FROM transactions').get();
     await pollOnce('01', bus, store, config, signal);
     await pollOnce('01', bus, store, config, signal);
     assert.deepEqual(port.writes.map(f => f.command), ['STATUS', 'GET_TXN', 'ACK_TXN', 'STATUS']);
-    const rows = reader.prepare('SELECT body, release_state, delivery_state FROM sales').all();
+    const rows = reader.prepare('SELECT body, release_state, delivery_state FROM transactions').all();
     assert.equal(rows.length, 1);
     assert.equal(rows[0].release_state, 'confirmed');
     assert.equal(rows[0].delivery_state, 'pending');

@@ -115,7 +115,7 @@ export async function runPoller(
 ): Promise<void> {
   const now = options.now ?? (() => performance.now());
   const sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
-  const intervalMs = options.intervalMs ?? 500;
+  const intervalMs = options.intervalMs ?? 2000;
   let index = 0;
   while (!signal.aborted) {
     const started = now();

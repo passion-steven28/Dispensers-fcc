@@ -26,6 +26,8 @@ interface BusOptions {
   logger?: FccLogger;
 }
 
+type SerialConfig = Pick<Config, 'serialPort' | 'serialBaud' | 'serialAcceptLiteralCrlf'> & Partial<Pick<Config, 'mappings'>>;
+
 function replyFor(frame: Frame, address: string, command: RequestCommand): Frame | Error | undefined {
   if (frame.address !== address) return;
   if (frame.command === 'ERROR') {
@@ -60,13 +62,13 @@ export class SerialBus implements SerialExchange {
   private nextOpenAt = 0;
   private backoffMs = 1000;
 
-  constructor(private readonly config: Pick<Config, 'serialPort' | 'serialBaud' | 'serialAcceptLiteralCrlf'>, options: BusOptions = {}) {
+  constructor(private readonly config: SerialConfig, options: BusOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 1000;
     this.quietMs = options.quietMs ?? 100;
     this.logger = options.logger;
     this.createPort = options.createPort ?? (() => new SerialPort({
       path: config.serialPort, baudRate: config.serialBaud, autoOpen: false, lock: true,
-      dataBits: 8, parity: 'even', stopBits: 1, rtscts: false, xon: false, xoff: false, xany: false,
+      dataBits: 8, parity: 'none', stopBits: 1, rtscts: false, xon: false, xoff: false, xany: false,
     }));
   }
 
@@ -166,7 +168,9 @@ export class SerialBus implements SerialExchange {
     signal.throwIfAborted();
     if (this.stopped) throw new Error('Serial bus is closed');
     if (this.active) throw new Error('Serial exchange already in progress');
-    const bytes = encodeRequest(address, command, data);
+    const includesFinalPipe = (frameAddress: string) =>
+      this.config.mappings?.find(mapping => mapping.address === frameAddress)?.checksumIncludesFinalPipe ?? false;
+    const bytes = encodeRequest(address, command, data, includesFinalPipe(address));
     if (this.handle && !this.handle.retired && !this.connected) this.disconnected(this.handle, new Error('Serial port disconnected'));
     if (this.nextOpenAt && command !== 'STATUS') throw new Error('Read fresh STATUS after serial reconnect');
     const controller = new AbortController();
@@ -190,7 +194,9 @@ export class SerialBus implements SerialExchange {
         event: 'serial_ignored', direction: 'RX', reason, wire, bytes: raw.length },
         'RX  ' + portName + ' -> FCC | ignored while waiting for pump ' + address + ' ' + command + ': ' + reason + ' | ' + wire);
     };
-    const decoder = new FrameDecoder(ignore, raw => ignore('data outside a dispenser frame', raw), this.config.serialAcceptLiteralCrlf);
+    const decoder = new FrameDecoder(
+      ignore, raw => ignore('data outside a dispenser frame', raw), this.config.serialAcceptLiteralCrlf, includesFinalPipe,
+    );
     const deadline = performance.now() + this.timeoutMs;
     const expire = () => {
       if (operation.aborted) return;

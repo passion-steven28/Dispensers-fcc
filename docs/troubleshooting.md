@@ -140,7 +140,7 @@ try {
     SELECT id AS saleId, address, source_id_raw AS sourceId, pump, nozzle,
            pts_transaction, end_local, release_state, delivery_state,
            attempt_count, next_attempt_at, last_error
-    FROM sales ORDER BY id DESC LIMIT 25
+    FROM transactions ORDER BY id DESC LIMIT 25
   `).all();
   console.table(rows);
 } finally {
@@ -155,10 +155,10 @@ For a long queue, query its oldest pending row per pump with the SQLite CLI on a
 ledger=/var/lib/dispensers-fcc/fcc.sqlite
 sqlite3 -readonly -header -column "$ledger" <<'SQL'
   WITH head AS (
-    SELECT MIN(id) AS id FROM sales WHERE delivery_state = 'pending' GROUP BY pump
+    SELECT MIN(id) AS id FROM transactions WHERE delivery_state = 'pending' GROUP BY pump
   )
-  SELECT sales.id, pump, address, source_id_raw, attempt_count, next_attempt_at, last_error
-  FROM sales JOIN head USING (id) ORDER BY pump;
+  SELECT t.id, pump, address, source_id_raw, attempt_count, next_attempt_at, last_error
+  FROM transactions AS t JOIN head USING (id) ORDER BY pump;
 SQL
 ```
 

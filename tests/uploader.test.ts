@@ -35,7 +35,7 @@ function capture(store: SalesStore, pump: number, source: number, address = conf
 }
 
 function row(store: SalesStore, id = 1) {
-  return store.db.prepare('SELECT * FROM sales WHERE id = ?').get(id)!;
+  return store.db.prepare('SELECT * FROM transactions WHERE id = ?').get(id)!;
 }
 
 function packet(body: Buffer) {
@@ -76,7 +76,7 @@ for (const prefix of ['', '/installation']) {
     const store = new SalesStore(db);
     capture(store, 1, 1050);
     // Legal whitespace distinguishes stored bytes from a newly serialized envelope.
-    db.exec("UPDATE sales SET body = body || char(10)");
+    db.exec("UPDATE transactions SET body = body || char(10)");
     const original = Buffer.from(String(row(store).body));
     const http = await receiver(t, (res, body) => res.end(JSON.stringify(ack(body))), prefix);
     assert.equal(await uploadNext(store, http.client, clock(), signal), true);
@@ -190,7 +190,7 @@ for (const interruption of ['lost response', 'killed after OK', 'local write fai
       if (interruption === 'lost response') {
         await uploadNext(store, http.client, time, signal);
       } else if (interruption === 'local write failure') {
-        firstDb.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE OF delivery_state ON sales BEGIN SELECT RAISE(ABORT, 'injected local update failure'); END");
+        firstDb.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE OF delivery_state ON transactions BEGIN SELECT RAISE(ABORT, 'injected local update failure'); END");
         await assert.rejects(uploadNext(store, http.client, time, signal), /injected local update failure/);
       } else {
         const child = spawn(process.execPath, ['--input-type=module', '-e', `

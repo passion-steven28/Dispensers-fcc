@@ -78,7 +78,7 @@ sequenceDiagram
 
 ### 1. Read the dispenser state and transaction
 
-`runPoller()` calls `pollOnce()` over the configured addresses in order. The normal cadence is one address turn every 500 ms, roughly 1.5 seconds between status reads of the same address on a healthy three-address bus. A turn can contain multiple exchanges. Slow turns extend the cycle. `SerialBus.exchange()` allows one exchange at a time and applies a one-second deadline to each exchange. It matches a meaningful reply from the requested address and waits for the driver to drain the write. [Poller](../src/serial/poller.ts) · [Serial exchange](../src/serial/port.ts)
+`runPoller()` calls `pollOnce()` over the configured addresses in order. The normal cadence is one address turn every two seconds, roughly six seconds between status reads of the same address on a healthy three-address bus. A turn can contain multiple exchanges. Slow turns extend the cycle. `SerialBus.exchange()` allows one exchange at a time and applies a one-second deadline to each exchange. It matches a meaningful reply from the requested address and waits for the driver to drain the write. [Poller](../src/serial/poller.ts) · [Serial exchange](../src/serial/port.ts)
 
 - `01` means idle and `02` means fueling. Both update status and let the FCC record any previously unconfirmed release as observed.
 - `03` means a sale awaits acknowledgment. The FCC requests `GET_TXN`, captures the returned `TXN` and sends `ACK_TXN` only after the local capture succeeds.
@@ -136,7 +136,7 @@ Example queued body using the PDF fixture, formatted for reading. `Volume` and `
 | --- | --- |
 | Original `TXN_ID` | Exact dispenser digits carried in the raw frame and sent back on `ACK_TXN`. |
 | Normalized source ID | Same digits with leading zeros removed. With `pts_id` and address, this identifies the source sale in SQLite. An identical replay reuses the existing row. Changed completion time, quantity, price, amount or totalizer for the same source key raises a conflict and withholds the acknowledgment. |
-| Local `sales.id` | FCC capture ID used by `lastCapture.saleId`, `lastUpload.saleId` and the log events. It is assigned inside the write transaction. |
+| Local `transactions.id` | FCC capture ID used by `lastCapture.saleId`, `lastUpload.saleId` and the log events. It is assigned inside the write transaction. |
 | `Packets[0].Id` | Correlates the HTTP acknowledgment. The store derives a sale's packet ID from the local ID and wraps at 65,535. Live status uses its own in-memory sequence. |
 | `Data.Transaction` | PTS transaction number. The FCC prefers the normalized source ID when it fits 1–65,535 and is free for this controller, pump and completion second. Otherwise, it assigns the first free number in that range for that scope. |
 | POS `transactionId` | Receiver-assigned business record ID presented in POS history. Match it back to the sale using the receiver controller, pump, PTS transaction and original end time. Nozzle and measurements help corroborate the match. |
@@ -274,9 +274,9 @@ For a read-only view of the sale identity and queue position, start `sqlite3 -re
 ```sql
 SELECT id, pump, address, source_id_raw, pts_transaction, packet_id,
        end_local, release_state, attempt_count, next_attempt_at, last_error
-FROM sales
+FROM transactions
 WHERE id IN (
-  SELECT MIN(id) FROM sales WHERE delivery_state = 'pending' GROUP BY pump
+  SELECT MIN(id) FROM transactions WHERE delivery_state = 'pending' GROUP BY pump
 )
 ORDER BY pump;
 ```

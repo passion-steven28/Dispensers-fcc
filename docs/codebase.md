@@ -101,7 +101,7 @@ sequenceDiagram
 
 ### Serial exchange and poll cadence
 
-`runPoller` iterates `config.mappings` in file order. It aims for 500 ms between the start of consecutive turns across the bus. Each turn completes before the next one starts. A turn that takes longer than 500 ms advances to the next address without sending catch-up polls. A `STATUS` of `01` or `02` stops the serial turn after `STATUS`. A `03` adds `GET_TXN` and, after successful capture, `ACK_TXN`. [Poll scheduling and branch logic](../src/serial/poller.ts) · [Cadence test](../tests/sale-flow.test.ts)
+`runPoller` iterates `config.mappings` in file order. It aims for two seconds between the start of consecutive turns across the bus. Each turn completes before the next one starts. A turn that takes longer than two seconds advances to the next address without sending catch-up polls. A `STATUS` of `01` or `02` stops the serial turn after `STATUS`. A `03` adds `GET_TXN` and, after successful capture, `ACK_TXN`. [Poll scheduling and branch logic](../src/serial/poller.ts) · [Cadence test](../tests/sale-flow.test.ts)
 
 `exchange` allows one request in flight. It opens a port configured for 8 data bits, even parity, 1 stop bit and no flow control. It starts listening before writing and requires both a matching reply and completion of the driver's `drain`. By default the 1 s exchange deadline covers opening, waiting for quiet, writing, draining and receiving. Malformed and unrelated frames are ignored. After a timeout, stale bytes extend a 100 ms quiet window when applicable. Disconnects back off between 1 and 30 seconds, and a replacement connection must establish a fresh `STATUS` before the poller continues a sale exchange. [Serial port](../src/serial/port.ts) · [Transport tests](../tests/protocol.test.ts)
 
@@ -115,7 +115,7 @@ Each sale has four identifiers that are used for different lookups.
 
 | Identifier | Meaning |
 | --- | --- |
-| `sales.id` and diagnostic `saleId` | Monotonic local capture number. Search the FCC ledger and sale events with this number. |
+| `transactions.id` and diagnostic `saleId` | Monotonic local capture number. Search the FCC ledger and sale events with this number. |
 | `source_id_raw` and `source_id_normalized` | Dispenser ID as received and its normalized form. Source uniqueness uses `pts_id`, `address` and the normalized ID, so different addresses may report the same counter. |
 | `pts_transaction` | Number sent as `Data.Transaction`. The store prefers the source number when it fits `1–65535` and is free for that PTS controller, pump and end time. Otherwise it allocates a free number in that range. |
 | `packet_id` | `Packets[0].Id` in the frozen sale envelope. It cycles through `1–65535` and correlates the request and acknowledgment. The POS can show its own business transaction ID. |
@@ -180,6 +180,8 @@ Numeric diagnostics timestamps are Unix epoch milliseconds. `nozzles.lastError` 
 | [`src/sales/pts-payload.ts`](../src/sales/pts-payload.ts) | `buildEnvelope` converts a normalized sale to the frozen single-packet JSON and enforces the 256 KiB envelope ceiling. |
 | [`src/storage/database.ts`](../src/storage/database.ts) | `openLedger`, `immediateTransaction` and `bindLedgerIdentity` establish WAL and `synchronous=FULL`, migrate, and bind a single PTS controller identity. |
 | [`src/storage/migrations/001-create-sales.sql`](../src/storage/migrations/001-create-sales.sql) | Schema version 1 tables, constraints and indexes for sale identifiers, pending deliveries and dispenser release lookups. |
+| [`src/storage/migrations/002-rename-tables.sql`](../src/storage/migrations/002-rename-tables.sql) | Schema version 2 renames the tables to `pts_controller` and `"transaction"`. |
+| [`src/storage/migrations/003-rename-transactions.sql`](../src/storage/migrations/003-rename-transactions.sql) | Schema version 3 renames `"transaction"` to `transactions`. |
 | [`src/storage/sales-store.ts`](../src/storage/sales-store.ts) | `SalesStore` implements capture and replay, transaction-number allocation, release observations, delivery queue and ledger diagnostics. |
 | [`src/pts/client.ts`](../src/pts/client.ts) | `createPtsClient`, `postSale` and internal `postPacket`. Owns URL construction, HTTP timeout, reply validation and response classification. |
 | [`src/pts/uploader.ts`](../src/pts/uploader.ts) | `uploadNext`, `runUploader`, `UploadEvent`, and injectable retry clock. Owns delivery attempts, retry timing and result events. |

@@ -218,13 +218,13 @@ test('pump 03 simulator mode requires a valid STATUS before GET_TXN and a valid 
   const ready = events.find(row => row.event === 'serial_reply' && row.reply === 'STATUS');
   assert.equal(ready?.bytes, 20);
   assert.equal(ready?.wire, ':03|STATUS|03|14\\\\r\\\\n');
-  assert.equal(db.prepare('SELECT count(*) AS n FROM sales').get()?.n, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM transactions').get()?.n, 0);
 
   port.writes.length = 0;
   transaction = wire('03', 'TXN', saleData).toString('ascii').replace(/\r\n$/, '\\r\\n');
   await poll();
   assert.deepEqual(requests(), ['STATUS', 'GET_TXN', 'ACK_TXN']);
-  assert.equal(db.prepare('SELECT release_state FROM sales').get()?.release_state, 'confirmed');
+  assert.equal(db.prepare('SELECT release_state FROM transactions').get()?.release_state, 'confirmed');
 });
 
 test('logs one committed capture across replays, the successful release and safe sale fields on the wire', async () => {
@@ -245,7 +245,7 @@ test('logs one committed capture across replays, the successful release and safe
   });
   const bus = new SerialBus({ serialPort: 'fixture', serialBaud: 9600 }, { createPort: () => port, logger });
   try {
-    db.exec("CREATE TRIGGER fail_capture BEFORE INSERT ON sales BEGIN SELECT RAISE(ABORT, 'failed commit'); END");
+    db.exec("CREATE TRIGGER fail_capture BEFORE INSERT ON transactions BEGIN SELECT RAISE(ABORT, 'failed commit'); END");
     await assert.rejects(pollOnce('01', bus, store, config, signal, state), /failed commit/);
     assert.ok(!events.some(row => row.event === 'sale_captured' || row.event === 'sale_acknowledged'));
     db.exec('DROP TRIGGER fail_capture');
